@@ -1,6 +1,11 @@
+import type { FileTreeEngine } from '../engine';
 import type { FileTreeIcons, RemappedIcon } from '../iconConfig';
 import type { FileTreePreparedInput } from '../preparedInput';
-import type { ContextMenuAnchorRect, GitStatusEntry } from '../publicTypes';
+import type {
+  ContextMenuAnchorRect,
+  GitStatus,
+  GitStatusEntry,
+} from '../publicTypes';
 import type { FileTreeDensity } from './density';
 
 /**
@@ -9,22 +14,8 @@ import type { FileTreeDensity } from './density';
  */
 export type FileTreePublicId = string;
 
-// The types below intentionally duplicate shapes from `@pierre/path-store`
-// (PathStoreCompareEntry, PathStorePathComparator, PathStoreInitialExpansion,
-// PathStoreRemoveOptions, PathStoreCollisionStrategy, PathStoreMoveOptions,
-// PathStoreOperation, and the relevant PathStoreConstructorOptions fields).
-//
-// They are NOT re-exports. Keeping a parallel set of `FileTree*` types lets
-// `@pierre/trees` present a self-contained public API: consumers never need to
-// import from `@pierre/path-store` to call `controller.batch(...)`,
-// `controller.move(...)`, etc. Path-store remains a runtime dependency but is
-// not part of the documented surface.
-//
-// Trade-off: there is no compile-time link between the two. If `path-store`
-// changes one of these shapes, update the matching `FileTree*` type here by
-// hand. The structural equivalence is exercised in tests via the values that
-// flow between the two layers.
-
+// Mirror the bundled stores' input and mutation types here so published
+// declarations can be used without either private package.
 export interface FileTreeSortEntry {
   basename: string;
   depth: number;
@@ -64,13 +55,19 @@ export interface FileTreeGitStatusPatch {
   set?: readonly GitStatusEntry[];
 }
 
-// Mirrors the subset of PathStoreConstructorOptions that trees forwards to its
-// underlying store. See the duplication note above the FileTree* type cluster.
 interface FileTreeStoreOptions {
+  /**
+   * Pass `wasmEngine` from `@pierre/trees/wasm` to prefer WebAssembly
+   * for nonempty presorted prepared input with default sorting.
+   * JavaScript is the default and fallback on each reset.
+   */
+  engine?: FileTreeEngine;
   flattenEmptyDirectories?: boolean;
   initialExpansion?: FileTreeInitialExpansion;
   initialExpandedPaths?: readonly FileTreePublicId[];
   presorted?: boolean;
+  /** Pin top-level names in this order, before other roots. */
+  rootOrder?: readonly string[];
   sort?: 'default' | FileTreeSortComparator;
 }
 
@@ -89,6 +86,10 @@ type FileTreeControllerBehaviorOptions = FileTreeStoreOptions & {
   fileTreeSearchMode?: FileTreeSearchMode;
   initialSearchQuery?: string | null;
   initialSelectedPaths?: readonly FileTreePublicId[];
+  /** Empty, known directories whose contents have not arrived yet. */
+  unloadedDirectories?: readonly FileTreePublicId[];
+  /** Reports individual expansion changes outside a non-empty search query. */
+  onExpandedChange?: FileTreeExpandedChangeListener;
   onSearchChange?: FileTreeSearchChangeListener;
   renaming?: boolean | FileTreeRenamingConfig;
 };
@@ -102,7 +103,98 @@ export interface FileTreeVisibleSegment {
   path: FileTreePublicId;
 }
 
+export type FileTreeDirectoryLoadState =
+  | 'unloaded'
+  | 'loading'
+  | 'loaded'
+  | 'error';
+
+export interface FileTreeChildPage {
+  /** Canonical paths of direct children. Directory names end in a slash. */
+  paths: readonly FileTreePublicId[];
+  /** New directories in this page whose own children are unknown. */
+  unloadedDirectories?: readonly FileTreePublicId[];
+}
+
+export interface FileTreeChildPageResult extends FileTreeChildPage {
+  /** Omit on the final page. The next request receives this opaque cursor. */
+  nextCursor?: string;
+}
+
+export type FileTreeChildLoader = (
+  directory: FileTreePublicId,
+  request: { cursor?: string; signal: AbortSignal }
+) => Promise<FileTreeChildPageResult>;
+
+/** Experimental snapshot of a canonical, default-order Wasm tree. */
+export interface FileTreeCompactOptions {
+  version: 1;
+  /** Trusted dedicated builder from this same release. The ordinary source
+   * is the fallback on pages without cross-origin isolation. */
+  worker?: { create(): Worker; input: unknown };
+  /** Files and explicit empty directories, including the preview. */
+  pathCount: number;
+  /** All files and directories, excluding the root. */
+  nodeCount: number;
+  estimatedVisibleRowCount?: number;
+}
+
+/** Uncompressed preorder bytes, at most 256 KiB per chunk. */
+export type FileTreeCompactSource = (request: {
+  signal: AbortSignal;
+}) => AsyncIterable<Uint8Array>;
+
+export interface FileTreePathStreamOptions {
+  /**
+   * Reserve space during this run for the final visible row count, including
+   * the prefix and visible folders. Must be a nonnegative safe integer.
+   * The model and keyboard navigation still see only committed rows.
+   */
+  estimatedVisibleRowCount?: number;
+  /** Resume strictly after this existing path, such as the last path of a preview. */
+  after?: string;
+}
+
+/**
+ * Yield new canonical paths in default tree order, also across chunks.
+ * Each chunk may contain up to 4,096 paths and 262,144 UTF-16 code units.
+ */
+export type FileTreePathSource = (
+  request: Pick<FileTreePathStreamOptions, 'after'> & {
+    signal: AbortSignal;
+  }
+) => AsyncIterable<readonly string[]>;
+
+export type FileTreePathStreamResult = {
+  committed: number;
+  /** Last committed path, or the supplied `after` if nothing was committed. */
+  lastPath: string | undefined;
+} & (
+  | { status: 'complete' | 'cancelled' }
+  | { status: 'error'; error: unknown }
+);
+
+export interface FileTreePathStream {
+  /** Resolves on completion, cancellation or failure. Earlier commits remain. */
+  done: Promise<FileTreePathStreamResult>;
+  cancel(): void;
+}
+
+export interface FileTreeLoadConnection {
+  retry(path: FileTreePublicId): void;
+  dispose(): void;
+}
+
+export interface FileTreeChildLoad {
+  readonly signal: AbortSignal;
+  append(page: FileTreeChildPage): boolean;
+  complete(): boolean;
+  fail(message?: string): boolean;
+}
+
 export interface FileTreeVisibleRow {
+  /** Absent on files and fully loaded directories. */
+  loadState?: FileTreeDirectoryLoadState;
   ancestorPaths: readonly FileTreePublicId[];
   depth: number;
   flattenedSegments?: readonly FileTreeVisibleSegment[];
@@ -145,7 +237,19 @@ export interface FileTreeFileHandle extends FileTreeItemHandleBase {
 
 export type FileTreeItemHandle = FileTreeDirectoryHandle | FileTreeFileHandle;
 
+/** String-valued data attributes on a row. Trees owns the reserved names. */
+export interface FileTreeRowAttributes {
+  [name: `data-${string}`]: string | undefined;
+  [name: `data-${'file-tree' | 'icon' | 'item' | 'truncate'}-${string}`]: undefined;
+  'data-type'?: never;
+  'data-flattened-truncation'?: never;
+}
+
 export interface FileTreeRenderOptions {
+  /** Called for rendered rows, including sticky copies. Use lowercase data-* names. */
+  getRowAttributes?: (
+    row: FileTreeVisibleRow
+  ) => FileTreeRowAttributes | null | undefined;
   // Hint how many rows should fit in the first render before the browser can
   // measure the real scroll viewport. Fractional values are allowed when the
   // desired first-render budget is not an exact multiple of itemHeight.
@@ -153,6 +257,10 @@ export interface FileTreeRenderOptions {
   itemHeight?: number;
   overscan?: number;
   stickyFolders?: boolean;
+  /** Side of a name to preserve first. Defaults to 'end' (the extension, when present). */
+  nameTruncationPriority?: 'start' | 'end';
+  /** Shorten each folder equally (default), shorten parents first, or clip the whole path at the end. */
+  flattenedSegmentsTruncation?: 'per-segment' | 'keep-last' | 'end';
 }
 
 export type FileTreeScrollOffset = 'top' | 'center' | 'nearest';
@@ -167,15 +275,15 @@ export type FileTreeSearchMode =
   | 'collapse-non-matches'
   | 'hide-non-matches';
 
-// Controls what happens to the search session when the search input loses
-// focus. `'close'` (the default, and the legacy behavior) clears the query and
-// closes the search session as soon as the input is blurred. `'retain'` keeps
-// the current query and leaves the session open, so the filter stays applied
-// until the caller explicitly closes it (via Escape, Enter, or a programmatic
-// `closeSearch()`). `'retain'` is useful for trees mounted with an
-// `initialSearchQuery` that should survive concurrent siblings stealing focus
-// during mount.
-export type FileTreeSearchBlurBehavior = 'close' | 'retain';
+/** On blur, 'close' ends search, 'retain' protects the initial query until
+ * interaction, and 'keep' leaves the filter active even after typing.
+ */
+export type FileTreeSearchBlurBehavior = 'close' | 'retain' | 'keep';
+
+export type FileTreeExpandedChangeListener = (
+  path: FileTreePublicId,
+  expanded: boolean
+) => void;
 
 export type FileTreeSearchChangeListener = (value: string | null) => void;
 
@@ -219,6 +327,7 @@ export interface FileTreeRenamingItem {
   path: FileTreePublicId;
 }
 
+/** Rename callbacks omit the trailing slash on directory paths. */
 export interface FileTreeRenameEvent {
   destinationPath: FileTreePublicId;
   isFolder: boolean;
@@ -231,12 +340,47 @@ export interface FileTreeRenamingConfig {
   onRename?: (event: FileTreeRenameEvent) => void;
 }
 
+/**
+ * User-visible text rendered by the tree. Supply translations through the
+ * `labels` option or `setLabels()`.
+ */
+export interface FileTreeLabels {
+  /** Placeholder of the built-in search input. */
+  searchPlaceholder: string;
+  /** Defaults to the supplied searchPlaceholder or "Search files". */
+  searchAriaLabel?: string;
+  /** Accessible name of the row action button that opens the context menu. */
+  contextMenuTrigger: string;
+  /** Accessible name of the inline rename input, given the row's name. */
+  renameItem: (itemName: string) => string;
+  /** Tooltip of the git status badge on a row, per status. */
+  gitStatusTitles: Readonly<Record<GitStatus, string>>;
+  /** Tooltip of the dot on a directory that contains git status changes. */
+  containsGitStatusTitle: string;
+  /** Status text while a directory is loading. */
+  folderLoading?: string;
+  /** Status text when a directory load fails. */
+  folderLoadError?: string;
+}
+
+/**
+ * Labels as accepted by the `labels` option and `setLabels()`. Any label left
+ * out, including an individual git status title, falls back to its English
+ * default from `DEFAULT_FILE_TREE_LABELS`.
+ */
+export type FileTreeLabelsOption = Partial<
+  Omit<FileTreeLabels, 'gitStatusTitles'>
+> & {
+  gitStatusTitles?: Partial<Record<GitStatus, string>>;
+};
+
 type FileTreeOptionSurface = FileTreeRenderOptions & {
   composition?: FileTreeCompositionOptions;
   density?: FileTreeDensity;
   gitStatus?: readonly GitStatusEntry[];
   id?: string;
   icons?: FileTreeIcons;
+  labels?: FileTreeLabelsOption;
   onSelectionChange?: FileTreeSelectionChangeListener;
   renderRowDecoration?: FileTreeRowDecorationRenderer;
   search?: boolean;
@@ -254,6 +398,9 @@ type FileTreeOptionSurface = FileTreeRenderOptions & {
 export type FileTreeOptions = FileTreeControllerOptions & FileTreeOptionSurface;
 
 export interface FileTreeRenderProps {
+  /** Adopt an interactive preview on first mount. Keep pointer targets
+   * active while scrolling and mount the focused row if it had DOM focus. */
+  preview?: { scrollTop: number; hasFocus: boolean };
   containerWrapper?: HTMLElement;
   fileTreeContainer?: HTMLElement;
 }
@@ -323,15 +470,27 @@ export type FileTreeMutationEventForType<
   ? FileTreeMutationEvent
   : Extract<FileTreeMutationEvent, { operation: TType }>;
 
-export interface FileTreeResetOptions {
+interface FileTreeResetBehaviorOptions {
+  unloadedDirectories?: readonly FileTreePublicId[];
   // When provided, replaces the baseline expansion set stored at construction
   // time. Useful when the caller is swapping in a dramatically different path
   // list (e.g. upgrading from an SSR preview to a full dataset) and wants the
   // fresh store to start with expansion state that reflects the new paths.
   initialExpandedPaths?: readonly FileTreePublicId[];
-  // Must describe the same path list passed to resetPaths(paths, ...).
-  preparedInput?: FileTreePreparedInput;
 }
+
+export type FileTreeResetOptions = FileTreeResetBehaviorOptions & {
+  // When omitted, the raw `paths` argument describes the tree. When provided,
+  // it must describe the same path list passed to resetPaths(paths, ...).
+  preparedInput?: FileTreePreparedInput;
+};
+
+// Options shape for the preparedInput-only `resetPaths` overload. `paths` may be
+// omitted entirely because `preparedInput` already carries the canonical path
+// list, so the runtime skips the parse + sort that raw `paths` would require.
+export type FileTreeResetPreparedOptions = FileTreeResetBehaviorOptions & {
+  preparedInput: FileTreePreparedInput;
+};
 
 export interface FileTreeMutationHandle {
   add(path: FileTreePublicId): void;
@@ -346,10 +505,14 @@ export interface FileTreeMutationHandle {
     handler: (event: FileTreeMutationEventForType<TType>) => void
   ): () => void;
   remove(path: FileTreePublicId, options?: FileTreeRemoveOptions): void;
+  // At least one of `paths` or `preparedInput` is required. Pass raw `paths`
+  // (optionally with a matching `preparedInput`), or pass `preparedInput`
+  // alone to skip the parse + sort that raw `paths` would otherwise require.
   resetPaths(
     paths: readonly FileTreePublicId[],
     options?: FileTreeResetOptions
   ): void;
+  resetPaths(options: FileTreeResetPreparedOptions): void;
 }
 
 export type FileTreeListener = () => void;
@@ -386,6 +549,7 @@ export type FileTreeContextMenuTriggerMode = 'both' | 'button' | 'right-click';
 export type FileTreeContextMenuButtonVisibility = 'always' | 'when-needed';
 
 export interface FileTreeContextMenuCompositionOptions {
+  /** Defaults to true when render, onOpen or onClose is supplied. */
   enabled?: boolean;
   triggerMode?: FileTreeContextMenuTriggerMode;
   buttonVisibility?: FileTreeContextMenuButtonVisibility;
@@ -411,9 +575,22 @@ export interface FileTreeCompositionOptions {
   header?: FileTreeHeaderCompositionOptions;
 }
 
+// A run of decoration text with an optional CSS color. Used to render a single
+// decoration with multiple independently colored pieces (e.g. green additions
+// and red deletions in one cell).
+export interface FileTreeRowDecorationTextPart {
+  text: string;
+  color?: string;
+}
+
 export interface FileTreeRowDecorationText {
   text: string;
   title?: string;
+  /** Decorative symbol displayed before the text or colored parts. */
+  leadingIcon?: RemappedIcon;
+  // When provided, the decoration renders these colored parts instead of the
+  // plain `text`. `text` is still used as the accessible/fallback string.
+  parts?: readonly FileTreeRowDecorationTextPart[];
 }
 
 export interface FileTreeRowDecorationIcon {

@@ -1,20 +1,60 @@
-import type { CreatePatchOptionsNonabortable } from 'diff';
+import type { CreatePatchOptions } from '@pierre/patches';
+import type { CreatePatchOptionsNonabortable as JsdiffCreatePatchOptions } from 'diff';
 import type { ElementContent } from 'hast';
-import type {
-  BundledLanguage,
-  BundledTheme,
-  CodeToHastOptions,
-  DecorationItem,
-  HighlighterGeneric,
-  LanguageRegistration,
-  ShikiTransformer,
-  ThemedToken,
-  ThemeRegistrationResolved,
-} from 'shiki';
+import type { BundledLanguage, BundledTheme } from 'shiki';
 
-export type { CreatePatchOptionsNonabortable };
+import type { DEFAULT_MESSAGES } from './constants';
+
+export type { DiffsTheme } from './highlighter/themes/types';
+export type {
+  CodeToHtmlOptions,
+  CodeToTokensOptions,
+  DecorationItem,
+  DiffsHighlighter,
+  DiffsEditorTokenizerOptions,
+  DiffsStreamTokenizer,
+  DiffsEditorTokenizer,
+  ThemedToken,
+  TokensResult,
+} from './highlighter/types';
+
+export type { CreatePatchOptions };
+export type { HighlightedToken } from '@pierre/highlights';
+/** @deprecated Use `CreatePatchOptions`. */
+export type CreatePatchOptionsNonabortable = JsdiffCreatePatchOptions;
+
+export interface ParseDiffOptions extends CreatePatchOptions {
+  preferredDiffLib?: DiffLib; // jsdiff is default
+  /**
+   * Preserve the patch's change blocks and line order without similarity
+   * realignment. Defaults to false.
+   */
+  disableLineMatching?: boolean;
+}
+
+export interface ParsePatchOptions {
+  /**
+   * Preserve the patch's change blocks and line order without similarity
+   * realignment. Defaults to false.
+   */
+  disableLineMatching?: boolean;
+  /** Prefix used to derive cache keys for parsed files, enabling worker-pool caching. */
+  cacheKeyPrefix?: string;
+  /**
+   * Throw on invalid patch data. Defaults to false: errors are reported with
+   * console.error and recovery is best-effort, without guaranteed valid output.
+   */
+  throwOnError?: boolean;
+}
 
 export type CodeViewScrollBehavior = 'instant' | 'smooth' | 'smooth-auto';
+
+/**
+ * How a virtualizer requested line scroll ended: 'settled' after the render
+ * that finishes the scroll, so the line's rows exist, or 'cancelled' when the
+ * user took over or a newer request replaced it.
+ */
+export type ScrollRequestResult = 'settled' | 'cancelled';
 
 /**
  * Represents a file's contents for generating diffs via `parseDiffFromFile` or
@@ -29,47 +69,46 @@ export interface FileContents {
   /** Explicitly set the syntax highlighting language instead of inferring from
    * filename. Generally you should not be setting this. */
   lang?: SupportedLanguages;
-  /** Optional header passed to the jsdiff library's `createTwoFilesPatch`. */
+  /** Optional header passed to the selected diff library. */
   header?: string;
-  /** This unique key is only used for Worker Pools to avoid subsequent requests
-   * if we've already highlighted the file.  Please note that if you modify the
-   * `contents` or `name`, you must update the `cacheKey`. */
+  /** Identifies a file for worker pool highlight caching. */
   cacheKey?: string;
 }
 
-export type HighlighterTypes = 'shiki-js' | 'shiki-wasm';
+export interface FileDiffLoadedChangedFiles {
+  oldFile: FileContents;
+  newFile: FileContents;
+}
 
-export type {
-  BundledLanguage,
-  CodeToHastOptions,
-  DecorationItem,
-  LanguageRegistration,
-  ShikiTransformer,
-  ThemeRegistrationResolved,
-  ThemedToken,
-};
+export interface FileDiffLoadedPureRenamedFile {
+  oldFile: null;
+  newFile: FileContents;
+}
 
-export type DiffsThemeNames =
-  | BundledTheme
-  | 'pierre-dark'
-  | 'pierre-dark-soft'
-  | 'pierre-light'
-  | 'pierre-light-soft'
-  | (string & {});
+export type FileDiffLoadedFiles =
+  | FileDiffLoadedChangedFiles
+  | FileDiffLoadedPureRenamedFile;
+
+export type DiffFileInput =
+  | { oldFile: FileContents; newFile: FileContents }
+  | { oldFile: null; newFile: FileContents }
+  | { oldFile: FileContents; newFile: null };
+
+export type MaybeDiffFileInput =
+  | DiffFileInput
+  | { oldFile?: undefined; newFile?: undefined };
+
+export type FileDiffContentsLoader = (
+  fileDiff: FileDiffMetadata
+) => Promise<FileDiffLoadedFiles>;
+
+export type HighlighterTypes = 'shiki-js' | 'shiki-wasm' | 'highlights';
+
+// Diffs accepts Shiki's bundled theme names and any additional theme name a
+// consumer registers through the highlighter/theming catalog.
+export type DiffsThemeNames = BundledTheme | (string & {});
 
 export type ThemesType = Record<'dark' | 'light', DiffsThemeNames>;
-
-/**
- * A Shiki highlighter instance configured with the library's supported
- * languages and themes. Used internally to generate syntax-highlighted AST
- * from file contents. By default diffs will ensure that only 1 highlighter is
- * instantiated per thread and shared for all syntax highlighting.  This
- * applies to the main thread and worker threads.
- */
-export type DiffsHighlighter = HighlighterGeneric<
-  SupportedLanguages,
-  DiffsThemeNames
->;
 
 /**
  * Describes the type of change for a file in a diff.
@@ -242,6 +281,10 @@ export interface Hunk {
 /**
  * Metadata and content for a single file's diff.  Think of this as a JSON
  * compatible representation of a diff for a single file.
+ *
+ * When a renderer uses `loadDiffFiles` to hydrate a partial diff, it upgrades
+ * this metadata object in place. Keep the same object identity stable when
+ * callers want that hydrated state to persist across later renders.
  */
 export interface FileDiffMetadata {
   /** The file's name and path. */
@@ -294,6 +337,10 @@ export interface FileDiffMetadata {
    * in the patch and hunk expansion is unavailable.
    *
    * When false, they contain the complete file contents.
+   *
+   * A hydrating renderer mutates a partial metadata object to flip this to
+   * false after `loadDiffFiles` resolves. Passing a freshly parsed partial
+   * object later is treated as a new partial render model.
    */
   isPartial: boolean;
 
@@ -314,10 +361,35 @@ export interface FileDiffMetadata {
    */
   additionLines: string[];
   /**
+   * Total character count of every entry in `deletionLines`. Producers and
+   * anything that replaces or mutates `deletionLines` must keep it in sync.
+   */
+  deletionCharacterCount: number;
+  /**
+   * Total character count of every entry in `additionLines`. Producers and
+   * anything that replaces or mutates `additionLines` must keep it in sync.
+   */
+  additionCharacterCount: number;
+  /**
+   * Set while an attached editor's session-scoped hunk updates have reshaped
+   * `hunks` away from a plain recompute (regions stay frozen during an edit
+   * session). Consumed by the session-exit recompute, which restores
+   * recompute-shaped hunks and clears the flag. It lives on the metadata so
+   * it survives instance recycling and pooling.
+   *
+   * @internal
+   */
+  editSessionDirty?: boolean;
+  /**
    * This unique key is only used for Worker Pools to avoid subsequent requests
    * to highlight if we've already highlighted the diff.  Please note that if
    * you modify the contents of the diff in any way, you will need to update
    * the `cacheKey`.
+   *
+   * When `loadDiffFiles` hydrates a partial diff, Diffs appends `:hydrated` to
+   * this key. Without a partial key, changed diffs derive a key from both
+   * loaded file keys and `parseDiffOptions.disableLineMatching`. Pure renames
+   * use the loaded new file's key.
    */
   cacheKey?: string;
 }
@@ -367,7 +439,9 @@ export type HunkSeparators =
   | 'line-info-basic'
   | 'custom';
 
-export type LineDiffTypes = 'word-alt' | 'word' | 'char' | 'none';
+export type LineDiffTypes = 'word-alt' | 'word-line' | 'word' | 'char' | 'none';
+
+export type DiffLib = '@pierre/patches' | 'jsdiff';
 
 export type DiffIndicators = 'classic' | 'bars' | 'none';
 
@@ -381,8 +455,16 @@ export interface BaseCodeOptions {
   disableVirtualizationBuffers?: boolean;
   stickyHeader?: boolean;
 
-  // Shiki config options, ignored if you're using a WorkerPoolManager
+  // Highlighter options, ignored if you're using a WorkerPoolManager
   preferredHighlighter?: HighlighterTypes;
+  /**
+   * When hydrating prerendered HTML, wait to load the highlighter (Shiki, its
+   * engine, themes and languages) until a render needs it, such as new
+   * contents or options, instead of preloading it as soon as the component
+   * hydrates. Prerendered code that never changes then never downloads the
+   * highlighter. false is default
+   */
+  deferHydrationHighlight?: boolean;
   useCSSClasses?: boolean;
   useTokenTransformer?: boolean;
   tokenizeMaxLineLength?: number;
@@ -398,10 +480,18 @@ export interface BaseDiffOptions extends BaseCodeOptions {
   disableBackground?: boolean;
   hunkSeparators?: HunkSeparators; // line-info is default
   expandUnchanged?: boolean; // false is default
+  /**
+   * Fetches full file contents for partial changed/renamed diffs parsed from
+   * patches. Return both sides for changed diffs and `oldFile: null` for pure
+   * renames. Added/deleted diffs already include their available side and thus
+   * this function serves no purpose in those contexts
+   */
+  loadDiffFiles?: FileDiffContentsLoader;
   // Auto-expand collapsed context at or below this size.
   collapsedContextThreshold?: number; // 2 is default
   // NOTE(amadeus): 'word-alt' attempts to join word regions that are separated
   // by a single character
+  // 'word-line' joins all changed word regions into one highlight per line.
   lineDiffType?: LineDiffTypes; // 'word-alt' is default
   maxLineDiffLength?: number; // 1000 is default
 
@@ -409,16 +499,40 @@ export interface BaseDiffOptions extends BaseCodeOptions {
   expansionLineCount?: number; // 100 is default
 
   /**
-   * Options forwarded to the underlying diff algorithm when computing diffs
-   * from file contents (oldFile/newFile). Has no effect on pre-parsed patches.
+   * Parser options used when computing diffs from file contents
+   * (oldFile/newFile) or recomputing edited diffs. Includes diff settings
+   * and the disableLineMatching escape hatch. Also used when deriving cache
+   * keys during partial diff hydration; use the same matching mode as the
+   * supplied patch. Does not change the hunks in supplied pre-parsed patches.
+   * Without a worker pool, `preferredDiffLib` also selects the library for word
+   * and character highlights; a pool uses its own `preferredDiffLib` for them.
    */
-  parseDiffOptions?: CreatePatchOptionsNonabortable;
+  parseDiffOptions?: ParseDiffOptions;
+}
+
+export type DiffsMessageKey = keyof typeof DEFAULT_MESSAGES;
+
+/**
+ * Every user-visible string the diff renders, keyed like
+ * `DEFAULT_MESSAGES`. Set them through `i18n.set()`.
+ */
+export type DiffsMessages = Record<DiffsMessageKey, string>;
+
+export interface DiffsI18nConfig {
+  /** BCP 47 locale used to pick plural forms. Defaults to `en`. */
+  locale?: string;
+  /** Messages to use. Any left out fall back to English. */
+  messages?: Partial<DiffsMessages>;
 }
 
 export type BaseDiffOptionsWithDefaults = Required<
   Omit<
     BaseDiffOptions,
-    'unsafeCSS' | 'preferredHighlighter' | 'parseDiffOptions'
+    | 'unsafeCSS'
+    | 'preferredHighlighter'
+    | 'deferHydrationHighlight'
+    | 'parseDiffOptions'
+    | 'loadDiffFiles'
   >
 >;
 
@@ -449,6 +563,10 @@ export type RenderHeaderPrefixCallback = (
   fileDiff: FileDiffMetadata
 ) => Element | string | number | null | undefined;
 
+export type RenderHeaderFilenameSuffixCallback = (
+  fileDiff: FileDiffMetadata
+) => Element | string | number | null | undefined;
+
 export type RenderFileMetadata = (
   file: FileContents
 ) => Element | string | number | null | undefined;
@@ -465,40 +583,60 @@ export interface SelectedLineRange {
   endSide?: SelectionSide;
 }
 
-type OptionalMetadata<T> = T extends undefined
+type OptionalMetadata<LAnnotation> = LAnnotation extends undefined
   ? { metadata?: undefined }
-  : { metadata: T };
+  : { metadata: LAnnotation };
 
-export type LineAnnotation<T = undefined> = {
+/**
+ * Annotation rendered for a file line. Use `lineNumber: 0` to render a
+ * file-level annotation above the first rendered file line.
+ */
+export type LineAnnotation<LAnnotation = undefined> = {
   lineNumber: number;
-} & OptionalMetadata<T>;
+} & OptionalMetadata<LAnnotation>;
 
-export type DiffLineAnnotation<T = undefined> = {
+/**
+ * Annotation rendered for one side of a diff line. Use `lineNumber: 0` to
+ * render a side-specific file-level annotation above the first hunk/separator.
+ */
+export type DiffLineAnnotation<LAnnotation = undefined> = {
   side: AnnotationSide;
   lineNumber: number;
-} & OptionalMetadata<T>;
+} & OptionalMetadata<LAnnotation>;
 
-export type CodeViewFileItem<T = undefined> = {
+export type CodeViewFileItem<LAnnotation = undefined> = {
   id: string;
   type: 'file';
   file: FileContents;
-  annotations?: LineAnnotation<T>[];
+  annotations?: LineAnnotation<LAnnotation>[];
   version?: number;
   collapsed?: boolean;
+  /**
+   * Put this item into edit mode. Requires `EditProvider` in React or the
+   * CodeView `createEditor` option in vanilla; ignored while `collapsed` is
+   * true. Make sure you bump the version when also changing the value.
+   */
+  edit?: boolean;
 };
 
-export type CodeViewDiffItem<T = undefined> = {
+export type CodeViewDiffItem<LAnnotation = undefined> = {
   id: string;
   type: 'diff';
   fileDiff: FileDiffMetadata;
-  annotations?: DiffLineAnnotation<T>[];
+  annotations?: DiffLineAnnotation<LAnnotation>[];
   version?: number;
   collapsed?: boolean;
+  /**
+   * Put this item into edit mode. Requires `EditProvider` in React or the
+   * CodeView `createEditor` option in vanilla; ignored while `collapsed` is
+   * true. Make sure you bump the version when also changing the value.
+   */
+  edit?: boolean;
 };
 
-export type CodeViewItem<T = undefined> =
-  | CodeViewFileItem<T>
-  | CodeViewDiffItem<T>;
+export type CodeViewItem<LAnnotation> =
+  | CodeViewFileItem<LAnnotation>
+  | CodeViewDiffItem<LAnnotation>;
 
 export interface CodeViewPositionScrollTarget {
   type: 'position';
@@ -649,6 +787,7 @@ export interface ObservedGridNodes {
   numberElement: HTMLElement | null;
   codeWidth: number | 'auto';
   numberWidth: number;
+  applyColumnVariables: boolean;
 }
 
 export type CodeColumnType = 'unified' | 'additions' | 'deletions';
@@ -657,6 +796,7 @@ export interface HunkData {
   slotName: string;
   hunkIndex: number;
   lines: number;
+  lineCountKnown: boolean;
   type: CodeColumnType;
   expandable?: {
     chunked: boolean;
@@ -694,20 +834,25 @@ export interface HunkExpansionRegion {
   fromEnd: number;
 }
 
+/** How far each collapsed region is expanded, keyed by hunk index. */
+export type ExpandedHunksMap = Map<number, HunkExpansionRegion>;
+
 export interface ForceDiffPlainTextOptions {
   forcePlainText: boolean;
+  lazyLineAST?: boolean;
   startingLine?: number;
   totalLines?: number;
-  expandedHunks?: Map<number, HunkExpansionRegion> | true;
+  expandedHunks?: ExpandedHunksMap | true;
   collapsedContextThreshold?: number;
 }
 
 export interface ForceFilePlainTextOptions {
   forcePlainText: boolean;
+  lazyLineAST?: boolean;
   startingLine?: number;
   totalLines?: number;
   // Pre-split lines for caching in windowing scenarios
-  lines?: string[];
+  lines?: readonly string[];
 }
 
 export interface RenderFileOptions {
@@ -717,6 +862,7 @@ export interface RenderFileOptions {
 }
 
 export interface RenderDiffOptions {
+  preferredDiffLib?: DiffLib;
   theme: DiffsThemeNames | Record<'dark' | 'light', DiffsThemeNames>;
   useTokenTransformer: boolean;
   tokenizeMaxLineLength: number;
@@ -740,6 +886,7 @@ export interface RenderedFileASTCache {
   options: RenderFileOptions;
   result: ThemedFileResult | undefined;
   renderRange: RenderRange | undefined;
+  isDirty?: boolean;
 }
 
 export interface RenderedDiffASTCache {
@@ -748,8 +895,20 @@ export interface RenderedDiffASTCache {
   options: RenderDiffOptions;
   result: ThemedDiffResult | undefined;
   renderRange: RenderRange | undefined;
+  isDirty?: boolean;
 }
 
+/**
+ * A window of rendered content. Two unit interpretations exist:
+ *
+ * - Renderer consumers (`DiffRowCursor` window predicates, windowed AST
+ *   requests, buffers, sticky specs) read `startingLine`/`totalLines` as
+ *   dense rendered-row indexes for the active diff style.
+ * - The editor reads them as zero-based document-line indexes of the new
+ *   file. `FileDiff.computeEditorRenderRange` converts the renderer range on
+ *   the editor-bound copy; the two coincide only while every line renders
+ *   (`expandUnchanged`).
+ */
 export interface RenderRange {
   startingLine: number;
   totalLines: number;

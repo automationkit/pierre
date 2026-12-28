@@ -26,9 +26,7 @@ const virtualizer = {
   getWindowSpecs() {
     return { top: 0, bottom: 1000 };
   },
-  getOffsetInScrollContainer() {
-    return 0;
-  },
+  measureFile: () => ({ top: 0, scale: 1 }),
   instanceChanged() {},
   isInstanceVisible() {
     return true;
@@ -70,7 +68,7 @@ function createVirtualizedFile(
     ...baseMetrics,
     ...metrics,
   });
-  instance.prepareCodeViewItem(file, 0);
+  instance.updateCodeViewLayout(file, 0);
   return instance;
 }
 
@@ -86,7 +84,7 @@ function createVirtualizedFileDiff(
     ...baseMetrics,
     ...metrics,
   });
-  instance.prepareCodeViewItem(fileDiff, 0);
+  instance.updateCodeViewLayout(fileDiff, 0);
   return instance;
 }
 
@@ -121,6 +119,20 @@ describe('virtual file padding metrics', () => {
       );
 
       expect(instance.getLinePosition(1)?.top).toBe(0);
+    });
+
+    test('clamps getLinePosition to the last line index, not a character offset', () => {
+      const longFirstLineFile: FileContents = {
+        name: 'file.ts',
+        contents: 'abcdef\nxyz',
+      };
+      const instance = new VirtualizedFile({}, virtualizer, baseMetrics);
+      instance.updateCodeViewLayout(longFirstLineFile, 0);
+
+      expect(instance.getLinePosition(100)).toEqual({
+        top: baseMetrics.diffHeaderHeight + baseMetrics.lineHeight,
+        height: baseMetrics.lineHeight,
+      });
     });
 
     test('uses paddingBottom instead of spacing in total height', () => {
@@ -188,7 +200,7 @@ describe('virtual file padding metrics', () => {
         paddingBottom: 13,
       });
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       expect(fileDiff.hunks.length).toBe(0);
       expect(instance.getVirtualizedHeight()).toBe(
@@ -196,7 +208,7 @@ describe('virtual file padding metrics', () => {
       );
     });
 
-    test('uses only the top region when collapsed', () => {
+    test('uses only the header when collapsed', () => {
       const fileDiff = createTwoHunkDiff();
       const [firstHunk] = fileDiff.hunks;
       if (firstHunk == null) {
@@ -212,15 +224,15 @@ describe('virtual file padding metrics', () => {
         }
       );
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       expect(instance.getVirtualizedHeight()).toBe(
-        baseMetrics.diffHeaderHeight + 6
+        baseMetrics.diffHeaderHeight
       );
       expect(
         instance.getLinePosition(firstHunk.additionStart, 'additions')
       ).toEqual({
-        top: baseMetrics.diffHeaderHeight + 6,
+        top: baseMetrics.diffHeaderHeight,
         height: 0,
       });
     });
@@ -248,7 +260,7 @@ describe('virtual file padding metrics', () => {
         paddingTop: 50,
         paddingBottom: 60,
       });
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       const [firstHunk, secondHunk] = fileDiff.hunks;
       if (firstHunk == null || secondHunk == null) {
@@ -290,7 +302,7 @@ describe('virtual file padding metrics', () => {
         (firstHunk.splitLineCount + secondHunk.splitLineCount) *
         codeViewLikeMetrics.lineHeight;
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       expect(firstHunk.collapsedBefore).toBeGreaterThan(0);
       expect(secondHunk.collapsedBefore).toBeGreaterThan(0);
@@ -331,7 +343,7 @@ describe('virtual file padding metrics', () => {
         (firstHunk.splitLineCount + secondHunk.splitLineCount) *
         codeViewLikeMetrics.lineHeight;
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       expect(
         instance.getLinePosition(firstHunk.additionStart, 'additions')?.top
@@ -378,7 +390,7 @@ describe('virtual file padding metrics', () => {
         (firstHunk.splitLineCount + secondHunk.splitLineCount) *
         codeViewLikeMetrics.lineHeight;
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       expect(
         instance.getLinePosition(firstHunk.additionStart, 'additions')?.top
@@ -413,7 +425,7 @@ describe('virtual file padding metrics', () => {
         codeViewLikeMetrics
       );
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       expect(firstHunk.collapsedBefore).toBeGreaterThan(0);
       expect(secondHunk.collapsedBefore).toBeGreaterThan(0);
@@ -448,7 +460,7 @@ describe('virtual file padding metrics', () => {
         codeViewLikeMetrics
       );
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
       expect(
         instance.getLinePosition(secondHunk.additionStart, 'additions')?.top
       ).toBe(
@@ -481,7 +493,7 @@ describe('virtual file padding metrics', () => {
         codeViewLikeMetrics
       );
 
-      instance.prepareCodeViewItem(fileDiff, 0);
+      instance.updateCodeViewLayout(fileDiff, 0);
 
       expect(firstHunk.collapsedBefore).toBeGreaterThan(0);
       expect(secondHunk.collapsedBefore).toBeGreaterThan(0);

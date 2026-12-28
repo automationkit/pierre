@@ -8,7 +8,10 @@ const options = {
   unsafeCSS: CustomScrollbarCSS,
 } as const;
 
-export const CODE_VIEW_ITEM_TYPE_EXAMPLE: PreloadFileOptions<undefined> = {
+export const CODE_VIEW_ITEM_TYPE_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'code_view_items.ts',
     contents: `type CodeViewFileItem<T = undefined> = {
@@ -17,6 +20,8 @@ export const CODE_VIEW_ITEM_TYPE_EXAMPLE: PreloadFileOptions<undefined> = {
   file: FileContents;
   annotations?: LineAnnotation<T>[];
   collapsed?: boolean;
+  // Enables per-item edit mode when editing is configured.
+  edit?: boolean;
   // Any time a value changes on an item, you must increment the version. This
   // is an intentional escape hatch to avoid potentially expensive deep object
   // equality checks
@@ -29,6 +34,8 @@ type CodeViewDiffItem<T = undefined> = {
   fileDiff: FileDiffMetadata;
   annotations?: DiffLineAnnotation<T>[];
   collapsed?: boolean;
+  // Enables per-item edit mode when editing is configured.
+  edit?: boolean;
   // Any time a value changes on an item, you must increment the version. This
   // is an intentional escape hatch to avoid potentially expensive deep object
   // equality checks
@@ -40,7 +47,10 @@ type CodeViewItem<T = undefined> = CodeViewFileItem<T> | CodeViewDiffItem<T>;`,
   options,
 };
 
-export const CODE_VIEW_LAYOUT_OPTIONS_EXAMPLE: PreloadFileOptions<undefined> = {
+export const CODE_VIEW_LAYOUT_OPTIONS_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'code_view_layout.ts',
     contents: `options: {
@@ -57,11 +67,13 @@ export const CODE_VIEW_LAYOUT_OPTIONS_EXAMPLE: PreloadFileOptions<undefined> = {
   options,
 };
 
-export const CODE_VIEW_ITEM_METRICS_OPTIONS_EXAMPLE: PreloadFileOptions<undefined> =
-  {
-    file: {
-      name: 'code_view_item_metrics.ts',
-      contents: `const options: CodeViewOptions = {
+export const CODE_VIEW_ITEM_METRICS_OPTIONS_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'code_view_item_metrics.ts',
+    contents: `const options: CodeViewOptions = {
   // As a general rule if you are using any \`unsafeCSS\` or custom line-height,
   // you should test with \`__devOnlyValidateItemHeights\` enabled to ensure
   // that estimations are working correctly. Otherwise CodeView's layout and
@@ -115,11 +127,14 @@ export const CODE_VIEW_ITEM_METRICS_OPTIONS_EXAMPLE: PreloadFileOptions<undefine
     paddingBottom: number | undefined;
   }
 }`,
-    },
-    options,
-  };
+  },
+  options,
+};
 
-export const CODE_VIEW_SCROLL_TARGETS_EXAMPLE: PreloadFileOptions<undefined> = {
+export const CODE_VIEW_SCROLL_TARGETS_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'code_view_scroll_targets.ts',
     contents: `// Scroll directly to a file or diff
@@ -153,10 +168,163 @@ viewer.scrollTo({ type: 'position', position: 0 });`,
   options,
 };
 
-export const CODE_VIEW_REACT_EXAMPLE: PreloadFileOptions<undefined> = {
+export const CODE_VIEW_SEARCH_REACT_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
-    name: 'code_view_react.tsx',
-    contents: `import {
+    name: 'code_view_search.tsx',
+    contents: `import type {
+  CodeViewItem,
+  CodeViewOptions,
+  SearchPanelState,
+} from '@pierre/diffs';
+import { resolveSearchShortcut } from '@pierre/diffs/edit';
+import { CodeView, type CodeViewHandle } from '@pierre/diffs/react';
+import { useEffect, useRef, useState } from 'react';
+
+const options: CodeViewOptions<undefined, undefined> = {
+  theme: { dark: 'pierre-dark', light: 'pierre-light' },
+  searchOptions: {
+    // The viewer stops binding cmd/ctrl+f itself; the window handler below
+    // owns it. Escape and find-again still work while a panel is open.
+    disableShortcuts: true,
+    // How the viewport moves to a match that navigation has to bring into
+    // view: 'smooth', 'smooth-auto', or the default 'instant'.
+    scrollBehavior: 'smooth',
+    // Matching options a fresh panel opens with.
+    defaults: { caseSensitive: true },
+  },
+};
+
+export function SearchableCodeView({
+  items,
+}: {
+  items: CodeViewItem<undefined>[];
+}) {
+  const viewer = useRef<CodeViewHandle<undefined, undefined>>(null);
+  // Reported on open and each change; counts are final when searching is false.
+  // Undefined on close.
+  const [search, setSearch] = useState<SearchPanelState>();
+
+  // Open find from anywhere on the page, not only while the viewer has focus.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const shortcut = resolveSearchShortcut(event);
+      const view = viewer.current;
+      if (shortcut == null || view == null) return;
+      if (shortcut === 'next' || shortcut === 'previous') {
+        // Leave the browser's find-again alone unless a panel is open.
+        if (!view.isSearchOpen()) return;
+        event.preventDefault();
+        view.navigateSearch(shortcut);
+      } else {
+        event.preventDefault();
+        // Like the built-in binding: both open shortcuts request the replace
+        // row, which only shows while the scope is an item being edited. Pass
+        // \`{ mode: shortcut }\` instead to open find-only on cmd/ctrl+f the
+        // way the standalone editor does.
+        view.openSearch();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  return (
+    <>
+      <p>{search == null ? '' : \`\${search.matchCount} matches for \${search.text}\${search.searching ? ' (searching)' : ''}\`}</p>
+      <button
+        onClick={() =>
+          // Search one editable item with a preset query.
+          viewer.current?.openSearch({
+            scope: { itemId: 'diff:src/app.ts' },
+            query: 'TODO',
+          })
+        }
+      >
+        Find TODOs
+      </button>
+      <CodeView
+        ref={viewer}
+        items={items}
+        options={{ ...options, onSearchStateChange: setSearch }}
+        style={{ height: '24rem', overflow: 'auto' }}
+      />
+    </>
+  );
+}`,
+  },
+  options,
+};
+
+export const CODE_VIEW_SEARCH_VANILLA_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'code_view_search.ts',
+    contents: `import { CodeView, type SearchPanelState } from '@pierre/diffs';
+import { resolveSearchShortcut } from '@pierre/diffs/edit';
+
+const badge = document.querySelector<HTMLElement>('#search-badge')!;
+
+const viewer = new CodeView({
+  theme: { dark: 'pierre-dark', light: 'pierre-light' },
+  searchOptions: {
+    // The viewer stops binding cmd/ctrl+f itself; the window handler below
+    // owns it. Escape and find-again still work while a panel is open.
+    disableShortcuts: true,
+    // How the viewport moves to a match that navigation has to bring into
+    // view: 'smooth', 'smooth-auto', or the default 'instant'.
+    scrollBehavior: 'smooth',
+    // Matching options a fresh panel opens with.
+    defaults: { caseSensitive: true },
+  },
+  // Reported on open and each change; counts are final when searching is
+  // false. Undefined on close.
+  onSearchStateChange(state: SearchPanelState | undefined) {
+    badge.textContent =
+      state == null ? '' : \`\${state.matchCount} matches for \${state.text}\${state.searching ? ' (searching)' : ''}\`;
+  },
+});
+viewer.setup(document.querySelector<HTMLElement>('#code-view')!);
+viewer.setItems(items);
+
+// Open find from anywhere on the page, not only while the viewer has focus.
+window.addEventListener('keydown', (event) => {
+  const shortcut = resolveSearchShortcut(event);
+  if (shortcut == null) return;
+  if (shortcut === 'next' || shortcut === 'previous') {
+    // Leave the browser's find-again alone unless a panel is open.
+    if (!viewer.isSearchOpen()) return;
+    event.preventDefault();
+    viewer.navigateSearch(shortcut);
+  } else {
+    event.preventDefault();
+    // Like the built-in binding: both open shortcuts request the replace row,
+    // which only shows while the scope is an item being edited. Pass
+    // \`{ mode: shortcut }\` instead to open find-only on cmd/ctrl+f the way
+    // the standalone editor does.
+    viewer.openSearch();
+  }
+});
+
+// Search one editable item with a preset query.
+viewer.openSearch({ scope: { itemId: 'diff:src/app.ts' }, query: 'TODO' });
+
+if (viewer.isSearchOpen()) {
+  viewer.closeSearch();
+}`,
+  },
+  options,
+};
+
+export const CODE_VIEW_REACT_EXAMPLE: PreloadFileOptions<undefined, undefined> =
+  {
+    file: {
+      name: 'code_view_react.tsx',
+      contents: `import {
   parseDiffFromFile,
   type CodeViewItem,
   type CodeViewLineSelection,
@@ -276,10 +444,13 @@ export function ReviewSurface() {
         }}
         selectedLines={selectedLines}
         onSelectedLinesChange={setSelectedLines}
+        renderHeaderPrefix={(item) => (
+          <span>{item.type === 'diff' ? 'Diff' : 'File'}</span>
+        )}
         renderHeaderMetadata={(item) =>
           item.type === 'diff' ? <span>{item.fileDiff.type}</span> : <span>file</span>
         }
-        renderAnnotation={(annotation, item) => (
+        renderAnnotation={(annotation, _fileOrDiff, item) => (
           <div>
             Note for {item.id} on line {annotation.lineNumber}
           </div>
@@ -288,11 +459,14 @@ export function ReviewSurface() {
     </>
   );
 }`,
-  },
-  options,
-};
+    },
+    options,
+  };
 
-export const CODE_VIEW_VANILLA_EXAMPLE: PreloadFileOptions<undefined> = {
+export const CODE_VIEW_VANILLA_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'code_view_vanilla.ts',
     contents: `import {
@@ -317,6 +491,11 @@ const viewer = new CodeView({
   layout: { paddingTop: 16, paddingBottom: 16, gap: 12 },
   onSelectedLinesChange(selection) {
     console.log('selected lines', selection);
+  },
+  renderHeaderPrefix(_headerData, context) {
+    const span = document.createElement('span');
+    span.textContent = context.item.type === 'diff' ? 'Diff' : 'File';
+    return span;
   },
   renderHeaderMetadata(_headerData, context) {
     return context.item.type === 'diff' ? context.item.fileDiff.type : 'file';
@@ -388,8 +567,171 @@ viewer.addItems([
     type: 'file',
     file: {
       name: 'CHANGELOG.md',
-      contents: '# Changelog\n\n- Added personalized greetings.',
+      contents: '# Changelog\\n\\n- Added personalized greetings.',
     },
+  },
+]);
+
+window.addEventListener('beforeunload', () => {
+  viewer.cleanUp();
+});`,
+  },
+  options,
+};
+
+export const CODE_VIEW_HEADER_FOOTER_REACT_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'code_view_header_footer.tsx',
+    contents: `import { parseDiffFromFile, type CodeViewItem } from '@pierre/diffs';
+import { CodeView } from '@pierre/diffs/react';
+import { useCallback, useMemo, useState } from 'react';
+
+const oldAppFile = {
+  name: 'src/app.ts',
+  contents: \`export function greet() {\n  return "hello";\n}\`,
+};
+
+const newAppFile = {
+  name: 'src/app.ts',
+  contents:
+    \`export function greet(name: string) {\n  return "hello " + name;\n}\`,
+};
+
+export function ReviewSurface() {
+  const [approved, setApproved] = useState(false);
+
+  const items = useMemo<CodeViewItem[]>(
+    () => [
+      {
+        id: 'diff:src/app.ts',
+        type: 'diff',
+        fileDiff: parseDiffFromFile(oldAppFile, newAppFile),
+      },
+    ],
+    []
+  );
+
+  // Rendered before the first item and portaled into a host element the
+  // viewer manages inside the scroll container. Not virtualized: always in
+  // the DOM. Memoize render callbacks so the viewer doesn't re-render the
+  // header on every parent render. (don't trust react compiler).
+  const renderHeader = useCallback(() => {
+    return (
+      <section className="pr-summary">
+        <h2>Add personalized greetings</h2>
+        <p>Threads a name through greet() so callers control the message.</p>
+        <span>1 file changed</span>
+      </section>
+    );
+  }, []);
+
+  // Rendered after the last item. Plain state-driven JSX: when it re-renders
+  // at a different height, the viewer re-measures automatically. List the
+  // state the callback reads in the deps so updates flow through. (don't trust
+  // react compiler).
+  const renderFooter = useCallback(() => {
+    return (
+      <div className="review-actions">
+        <span>{approved ? 'Approved' : 'Reviewed 1 of 1 files'}</span>
+        <button type="button" onClick={() => setApproved(true)}>
+          Approve changes
+        </button>
+      </div>
+    );
+  }, [approved]);
+
+  return (
+    <CodeView
+      items={items}
+      style={{ height: 600, overflow: 'auto' }}
+      options={{
+        theme: { dark: 'pierre-dark', light: 'pierre-light' },
+        stickyHeaders: true,
+        layout: { paddingTop: 16, paddingBottom: 16, gap: 12 },
+      }}
+      renderCodeViewHeader={renderHeader}
+      renderCodeViewFooter={renderFooter}
+    />
+  );
+}`,
+  },
+  options,
+};
+
+export const CODE_VIEW_HEADER_FOOTER_VANILLA_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'code_view_header_footer.ts',
+    contents: `import { CodeView, parseDiffFromFile } from '@pierre/diffs';
+
+const root = document.getElementById('review-root');
+if (root == null) {
+  throw new Error('Expected #review-root to exist');
+}
+
+root.style.height = '600px';
+root.style.overflow = 'auto';
+
+// Create the header element once, outside the callback. To update it later,
+// mutate it in place: the viewer observes the host and re-measures height
+// changes automatically.
+const summaryCard = document.createElement('section');
+summaryCard.className = 'pr-summary';
+const summaryTitle = document.createElement('h2');
+summaryTitle.textContent = 'Add personalized greetings';
+const summaryBody = document.createElement('p');
+summaryBody.textContent =
+  'Threads a name through greet() so callers control the message.';
+summaryCard.append(summaryTitle, summaryBody);
+
+const approveBar = document.createElement('div');
+approveBar.className = 'review-actions';
+const approveButton = document.createElement('button');
+approveButton.type = 'button';
+approveButton.textContent = 'Approve changes';
+approveButton.addEventListener('click', () => {
+  // Mutating the existing element is the whole update model; no re-render
+  // call is needed, and the new height is measured automatically.
+  approveBar.textContent = 'Approved';
+});
+approveBar.append('Reviewed 1 of 1 files — ', approveButton);
+
+const viewer = new CodeView({
+  theme: { dark: 'pierre-dark', light: 'pierre-light' },
+  stickyHeaders: true,
+  layout: { paddingTop: 16, paddingBottom: 16, gap: 12 },
+  // Return the same element across calls. Returning undefined instead would
+  // empty the host; removing the callback removes the host entirely.
+  renderCodeViewHeader() {
+    return summaryCard;
+  },
+  renderCodeViewFooter() {
+    return approveBar;
+  },
+});
+
+viewer.setup(root);
+
+viewer.setItems([
+  {
+    id: 'diff:src/app.ts',
+    type: 'diff',
+    fileDiff: parseDiffFromFile(
+      {
+        name: 'src/app.ts',
+        contents: 'export function greet() {\\n  return "hello";\\n}',
+      },
+      {
+        name: 'src/app.ts',
+        contents:
+          'export function greet(name: string) {\\n  return "hello " + name;\\n}',
+      }
+    ),
   },
 ]);
 

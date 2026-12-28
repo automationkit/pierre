@@ -13,7 +13,12 @@ import {
 import { UnresolvedFileHunksRenderer } from '../src/renderers/UnresolvedFileHunksRenderer';
 import { createGutterGap, createHastElement } from '../src/utils/hast_utils';
 import { parseMergeConflictDiffFromFile } from '../src/utils/parseMergeConflictDiffFromFile';
-import { assertDefined, isHastElement } from './testUtils';
+import {
+  assertDefined,
+  collectAllElements,
+  contentAST,
+  isHastElement,
+} from './testUtils';
 
 afterAll(async () => {
   await disposeHighlighter();
@@ -66,40 +71,21 @@ function getTopLevelBufferIndex(rows: ElementContent[]): number {
   });
 }
 
-function findFirstElementWithProperty(
-  rows: ElementContent[],
-  property: string
-): ElementContent | undefined {
-  for (const row of rows) {
-    if (!isHastElement(row)) {
-      continue;
-    }
-    if (row.properties?.[property] != null) {
-      return row;
-    }
-    const child = findFirstElementWithProperty(row.children, property);
-    if (child != null) {
-      return child;
-    }
-  }
-  return undefined;
-}
-
 class UnifiedInjectedRowTestRenderer extends DiffHunksRenderer {
-  protected override getUnifiedInjectedRowsForLine = (
+  public override getUnifiedInjectedRowsForLine(
     ctx: RenderedLineContext
-  ): UnifiedInjectedRowPlacement | undefined => {
+  ): UnifiedInjectedRowPlacement | undefined {
     if (ctx.additionLine?.lineNumber !== 1) {
       return undefined;
     }
     return { before: [createInjectedRow('unified-before-line-1')] };
-  };
+  }
 }
 
 class SplitInjectedRowTestRenderer extends DiffHunksRenderer {
-  protected override getSplitInjectedRowsForLine = (
+  public override getSplitInjectedRowsForLine(
     ctx: RenderedLineContext
-  ): SplitInjectedRowPlacement | undefined => {
+  ): SplitInjectedRowPlacement | undefined {
     if (ctx.splitLineIndex !== 0) {
       return undefined;
     }
@@ -115,7 +101,7 @@ class SplitInjectedRowTestRenderer extends DiffHunksRenderer {
         },
       ],
     };
-  };
+  }
 }
 
 describe('injected row hooks', () => {
@@ -130,10 +116,13 @@ describe('injected row hooks', () => {
 
     const result = await renderer.asyncRender(diff);
 
-    assertDefined(result.unifiedContentAST, 'expected unified content AST');
-    const lineIndex = getTopLevelLineIndex(result.unifiedContentAST, 1);
+    assertDefined(
+      contentAST(result, 'unified'),
+      'expected unified content AST'
+    );
+    const lineIndex = getTopLevelLineIndex(contentAST(result, 'unified'), 1);
     const inlineRowIndex = getTopLevelRowIndex(
-      result.unifiedContentAST,
+      contentAST(result, 'unified'),
       'unified-before-line-1'
     );
 
@@ -154,31 +143,37 @@ describe('injected row hooks', () => {
 
     const result = await renderer.asyncRender(diff);
 
-    assertDefined(result.deletionsContentAST, 'expected deletions content AST');
-    assertDefined(result.additionsContentAST, 'expected additions content AST');
+    assertDefined(
+      contentAST(result, 'deletions'),
+      'expected deletions content AST'
+    );
+    assertDefined(
+      contentAST(result, 'additions'),
+      'expected additions content AST'
+    );
 
     expect(result.rowCount).toBe(diff.splitLineCount + 2);
-    expect(getTopLevelRowNames(result.deletionsContentAST)).toEqual([
+    expect(getTopLevelRowNames(contentAST(result, 'deletions'))).toEqual([
       'split-deletion-only',
       'split-deletion-paired',
     ]);
-    expect(getTopLevelRowNames(result.additionsContentAST)).toEqual([
+    expect(getTopLevelRowNames(contentAST(result, 'additions'))).toEqual([
       'split-addition-paired',
     ]);
 
     const additionBufferIndex = getTopLevelBufferIndex(
-      result.additionsContentAST
+      contentAST(result, 'additions')
     );
     const additionPairedIndex = getTopLevelRowIndex(
-      result.additionsContentAST,
+      contentAST(result, 'additions'),
       'split-addition-paired'
     );
     const deletionOnlyIndex = getTopLevelRowIndex(
-      result.deletionsContentAST,
+      contentAST(result, 'deletions'),
       'split-deletion-only'
     );
     const deletionPairedIndex = getTopLevelRowIndex(
-      result.deletionsContentAST,
+      contentAST(result, 'deletions'),
       'split-deletion-paired'
     );
 
@@ -211,31 +206,54 @@ describe('injected row hooks', () => {
 
     const result = await renderer.asyncRender(fileDiff);
 
-    assertDefined(result.unifiedContentAST, 'expected unified content AST');
-    const actionRowIndex = result.unifiedContentAST.findIndex((row) => {
+    assertDefined(
+      contentAST(result, 'unified'),
+      'expected unified content AST'
+    );
+    const actionRowIndex = contentAST(result, 'unified').findIndex((row) => {
       return (
         isHastElement(row) &&
         row.properties?.['data-merge-conflict-actions'] != null
       );
     });
-    const actionButton = findFirstElementWithProperty(
-      result.unifiedContentAST,
-      'data-merge-conflict-action'
+    const actionButtons = collectAllElements(
+      contentAST(result, 'unified')
+    ).filter((el) => el.properties?.['data-merge-conflict-action'] != null);
+    const actionAnchorIndex = getTopLevelLineIndex(
+      contentAST(result, 'unified'),
+      1
     );
-    const actionAnchorIndex = getTopLevelLineIndex(result.unifiedContentAST, 1);
-    const markerRows = result.unifiedContentAST.filter((row) => {
+    const markerRows = contentAST(result, 'unified').filter((row) => {
       return (
         isHastElement(row) &&
         row.properties?.['data-merge-conflict-marker-row'] != null
       );
     });
 
+    // The fixture declares one conflict region with three marker lines
+    // (<<<<<<<, =======, >>>>>>>), so the parser reports one action row and
+    // three marker rows; the renderer must emit exactly those rows on top of
+    // the diff's own unified lines.
+    expect(actions).toHaveLength(1);
+    expect(conflictMarkerRows).toHaveLength(3);
+    expect(markerRows).toHaveLength(conflictMarkerRows.length);
     expect(result.rowCount).toBe(
-      fileDiff.unifiedLineCount + actions.length + markerRows.length
+      fileDiff.unifiedLineCount + actions.length + conflictMarkerRows.length
     );
-    expect(markerRows).toHaveLength(3);
     expect(actionRowIndex).toBe(actionAnchorIndex + 1);
-    assertDefined(actionButton, 'expected merge conflict action button');
-    expect(isHastElement(actionButton)).toBe(true);
+    // The action row carries the three default resolution buttons, each tagged
+    // with the conflict (index 0, the fixture's only one) it resolves.
+    expect(
+      actionButtons.map((button) => ({
+        tagName: button.tagName,
+        action: button.properties?.['data-merge-conflict-action'],
+        conflictIndex:
+          button.properties?.['data-merge-conflict-conflict-index'],
+      }))
+    ).toEqual([
+      { tagName: 'button', action: 'current', conflictIndex: '0' },
+      { tagName: 'button', action: 'incoming', conflictIndex: '0' },
+      { tagName: 'button', action: 'both', conflictIndex: '0' },
+    ]);
   });
 });

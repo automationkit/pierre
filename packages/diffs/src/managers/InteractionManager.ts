@@ -1,5 +1,4 @@
-import { toHtml } from 'hast-util-to-html';
-
+import type { LineExpansion } from '../rows/LineCuts';
 import type {
   AnnotationSide,
   DiffLineEventBaseProps,
@@ -13,9 +12,13 @@ import type {
   SelectionSide,
   TokenEventBase,
 } from '../types';
+import { areObjectsEqual } from '../utils/areObjectsEqual';
 import { areSelectionPointsEqual } from '../utils/areSelectionPointsEqual';
 import { areSelectionsEqual } from '../utils/areSelectionsEqual';
 import { createGutterUtilityElement } from '../utils/createGutterUtilityElement';
+import { hastToHtml } from '../utils/hastToHtml';
+import { isGutterUtilityPath } from '../utils/isGutterUtilityPath';
+import { dequeueRender, queueRender } from './UniversalRenderingManager';
 
 interface TokenCache {
   tokenElement: HTMLElement;
@@ -52,6 +55,17 @@ export interface OnDiffLineEnterLeaveProps extends DiffLineEventBaseProps {
 
 export interface SelectionWriteOptions {
   notify?: boolean;
+  // Limit the selected-line highlight to one side's column of a split diff.
+  // It has no effect on unified or single-file views, whose one code column
+  // carries no side attribute.
+  activeLineSide?: SelectionSide;
+  // Highlight only the gutter line number, not the line background.
+  lineNumberOnly?: boolean;
+}
+
+interface EditorActiveLineWriteOptions {
+  lineNumberOnly?: boolean;
+  side?: SelectionSide;
 }
 
 export type GetLineIndexUtility = (
@@ -77,6 +91,7 @@ interface ExpandoEventProps {
   hunkIndex: number;
   direction: ExpansionDirections;
   all: boolean;
+  side: SelectionSide;
 }
 
 export type GetHoveredLineResult<TMode extends InteractionManagerMode> =
@@ -106,8 +121,26 @@ interface SelectionEnds {
   bottom: SelectionPoint;
 }
 
-interface ResolvedLineTarget<TMode extends InteractionManagerMode> {
-  kind: 'line';
+interface LineRenderState {
+  range: SelectedLineRange | null;
+  highlightSide: SelectionSide | undefined;
+  lineNumberOnly: boolean;
+}
+
+interface SelectionRenderState {
+  selectedLines: LineRenderState;
+  editorActiveLine: LineRenderState;
+}
+
+interface LineRenderColumn {
+  content: HTMLElement;
+  gutter: HTMLElement;
+  renderEditorActiveLine: boolean;
+  renderSelectedLines: boolean;
+}
+
+// What every target on a line knows about that line.
+interface ResolvedLineFields<TMode extends InteractionManagerMode> {
   lineType: LineTypes;
   lineElement: HTMLElement;
   lineNumber: number;
@@ -117,15 +150,16 @@ interface ResolvedLineTarget<TMode extends InteractionManagerMode> {
   splitLineIndex: number | undefined;
 }
 
-interface ResolvedTokenTarget<TMode extends InteractionManagerMode> {
+interface ResolvedLineTarget<
+  TMode extends InteractionManagerMode,
+> extends ResolvedLineFields<TMode> {
+  kind: 'line';
+}
+
+interface ResolvedTokenTarget<
+  TMode extends InteractionManagerMode,
+> extends ResolvedLineFields<TMode> {
   kind: 'token';
-  lineType: LineTypes;
-  lineElement: HTMLElement;
-  lineNumber: number;
-  numberColumn: boolean;
-  numberElement: HTMLElement;
-  side: TMode extends 'diff' ? AnnotationSide : undefined;
-  splitLineIndex: number | undefined;
   tokenElement: HTMLElement;
   tokenText: string;
   lineCharStart: number;
@@ -138,9 +172,19 @@ export interface MergeConflictActionTarget {
   conflictIndex: number;
 }
 
+// The button that shows a cut-off line whole. It counts as part of its line
+// for hovering.
+interface ResolvedLineExpandTarget<
+  TMode extends InteractionManagerMode,
+> extends ResolvedLineFields<TMode> {
+  kind: 'expand-line';
+  expansion: LineExpansion;
+}
+
 type ResolvedPointerTarget<TMode extends InteractionManagerMode> =
   | ResolvedLineTarget<TMode>
   | ResolvedTokenTarget<TMode>
+  | ResolvedLineExpandTarget<TMode>
   | ExpandoEventProps
   | MergeConflictActionTarget;
 
@@ -152,7 +196,8 @@ type TokenPointerTarget<TMode extends InteractionManagerMode> =
 
 type HoverableLinePointerTarget<TMode extends InteractionManagerMode> =
   | LinePointerTarget<TMode>
-  | TokenPointerTarget<TMode>;
+  | TokenPointerTarget<TMode>
+  | ResolvedLineExpandTarget<TMode>;
 
 interface SessionIdle {
   mode: 'idle';
@@ -211,10 +256,12 @@ export interface InteractionManagerOptions<
   TMode extends InteractionManagerMode,
 > extends InteractionManagerBaseOptions<TMode> {
   usesCustomGutterUtility?: boolean;
+  onLineExpand?(target: LineExpansion): void;
   onHunkExpand?(
     hunkIndex: number,
     direction: ExpansionDirections,
-    expansionLineCountOverride?: number
+    expansionLineCountOverride?: number,
+    side?: SelectionSide
   ): unknown;
   onMergeConflictActionClick?(target: MergeConflictActionTarget): void;
 }
@@ -241,10 +288,21 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
   private hasDocumentPointerListeners = false;
 
   private selectedRange: SelectedLineRange | null = null;
+  private selectedRangeHighlightSide: SelectionSide | undefined;
+  private selectedRangeLineNumberOnly = false;
+  // Editor caret highlights are retained separately so selected lines and the
+  // cursor line can render without overwriting each other.
+  private editorActiveLine: number | null = null;
+  private editorActiveLineSide: SelectionSide | undefined;
+  private editorLineNumberOnly = false;
   private proposedSelectedRange: SelectedLineRange | null | undefined;
-  private renderedSelectionRange: SelectedLineRange | null | undefined;
+  private renderedSelectedLinesState: LineRenderState | undefined;
+  private renderedEditorActiveLineState: LineRenderState | undefined;
+  // The elements carrying each mark, so clearing them never scans the tree.
+  // Undefined until the first render, when markup may already carry marks.
+  private markedSelectedElements: Element[] | undefined;
+  private markedEditorActiveElements: Element[] | undefined;
   private selectionAnchor: SelectionPoint | undefined;
-  private queuedSelectionRender: number | undefined;
   private pointerSession: PointerSession = { mode: 'idle' };
 
   constructor(
@@ -252,8 +310,16 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     private options: InteractionManagerOptions<TMode>
   ) {}
 
+  // New options take effect on the pre already set up; unchanged options are
+  // a no-op.
   setOptions(options: InteractionManagerOptions<TMode>): void {
+    if (areObjectsEqual(this.options, options)) {
+      return;
+    }
     this.options = options;
+    if (this.pre != null) {
+      this.setup(this.pre);
+    }
   }
 
   cleanUp(): void {
@@ -273,17 +339,18 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     this.clearHoveredToken();
     this.detachDocumentPointerListeners();
     this.clearPointerSession();
-    if (this.queuedSelectionRender != null) {
-      cancelAnimationFrame(this.queuedSelectionRender);
-      this.queuedSelectionRender = undefined;
-    }
+    dequeueRender(this.renderSelection);
     this.interactiveLinesAttr = false;
     this.interactiveLineNumbersAttr = false;
     this.hasPointerListeners = false;
+    this.markedSelectedElements = undefined;
+    this.markedEditorActiveElements = undefined;
+    this.setSelectionDirty();
   }
 
+  // Rows keep the selection marks written on them; the component calls
+  // `setSelectionDirty` when a render wrote rows that have none.
   setup(pre: HTMLPreElement): void {
-    this.setSelectionDirty();
     const { usesCustomGutterUtility = false, enableGutterUtility = false } =
       this.options;
 
@@ -314,11 +381,15 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
   }
 
   setSelectionDirty(): void {
-    this.renderedSelectionRange = undefined;
+    this.renderedSelectedLinesState = undefined;
+    this.renderedEditorActiveLineState = undefined;
   }
 
   isSelectionDirty(): boolean {
-    return this.renderedSelectionRange === null;
+    return (
+      this.renderedSelectedLinesState === undefined ||
+      this.renderedEditorActiveLineState === undefined
+    );
   }
 
   setSelection(
@@ -329,16 +400,41 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       range === this.selectedRange ||
       areSelectionsEqual(range ?? undefined, this.selectedRange ?? undefined)
     );
-    if (!this.isSelectionDirty() && !isRangeChange) {
+    const lineNumberOnly = options?.lineNumberOnly ?? false;
+    const isStyleChange =
+      options?.activeLineSide !== this.selectedRangeHighlightSide ||
+      lineNumberOnly !== this.selectedRangeLineNumberOnly;
+    if (!this.isSelectionDirty() && !isRangeChange && !isStyleChange) {
       return;
     }
     this.proposedSelectedRange = undefined;
     this.selectedRange = range;
+    this.selectedRangeHighlightSide = options?.activeLineSide;
+    this.selectedRangeLineNumberOnly = lineNumberOnly;
     this.renderSelection();
     this.placeUtility();
     if (isRangeChange && options?.notify !== false) {
-      this.notifySelectionCommitted();
+      this.notifySelectionCommitted(range);
     }
+  }
+
+  // Update the editor caret decoration without changing selected lines,
+  // callbacks, or gutter utility placement.
+  setEditorActiveLine(
+    lineNumber: number | null,
+    { lineNumberOnly = false, side }: EditorActiveLineWriteOptions = {}
+  ): void {
+    const isLineChange = lineNumber !== this.editorActiveLine;
+    const isStyleChange =
+      side !== this.editorActiveLineSide ||
+      lineNumberOnly !== this.editorLineNumberOnly;
+    if (!this.isSelectionDirty() && !isLineChange && !isStyleChange) {
+      return;
+    }
+    this.editorActiveLine = lineNumber;
+    this.editorActiveLineSide = side;
+    this.editorLineNumberOnly = lineNumberOnly;
+    this.renderSelection();
   }
 
   getSelection(): SelectedLineRange | null {
@@ -365,6 +461,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
 
   handlePointerClick = (event: MouseEvent): void => {
     const {
+      onLineExpand,
       onHunkExpand,
       onLineClick,
       onLineNumberClick,
@@ -372,6 +469,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       onMergeConflictActionClick,
     } = this.options;
     if (
+      onLineExpand == null &&
       onHunkExpand == null &&
       onLineClick == null &&
       onLineNumberClick == null &&
@@ -386,12 +484,17 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     ) {
       return;
     }
-    debugLogIfEnabled(
-      this.options.__debugPointerEvents,
-      'click',
-      'FileDiff.DEBUG.handlePointerClick:',
-      event
-    );
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development'
+    ) {
+      debugLogIfEnabled(
+        this.options.__debugPointerEvents,
+        'click',
+        'FileDiff.DEBUG.handlePointerClick:',
+        event
+      );
+    }
     this.handlePointerEvent({ eventType: 'click', event });
   };
 
@@ -420,12 +523,27 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     ) {
       return;
     }
-    debugLogIfEnabled(
-      this.options.__debugPointerEvents,
-      'move',
-      'FileDiff.DEBUG.handlePointerMove:',
-      event
-    );
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development'
+    ) {
+      debugLogIfEnabled(
+        this.options.__debugPointerEvents,
+        'move',
+        'FileDiff.DEBUG.handlePointerMove:',
+        event
+      );
+    }
+    // A mouse button held outside of a selection gesture means the browser is
+    // dragging, usually to select text. That is not hover, so hover ends until
+    // the button is released. A press on the gutter utility leaves it in place
+    // so its click can still land.
+    if (event.buttons !== 0 && this.pointerSession.mode === 'idle') {
+      if (!isGutterUtilityPath(event.composedPath())) {
+        this.endHover(event);
+      }
+      return;
+    }
     // should we perhaps throttle this a bit because move can be fast as fuk
     // boiiii
     this.handlePointerEvent({ eventType: 'move', event });
@@ -433,50 +551,80 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
 
   handlePointerLeave = (event: PointerEvent): void => {
     const { __debugPointerEvents } = this.options;
-    debugLogIfEnabled(
-      __debugPointerEvents,
-      'move',
-      'FileDiff.DEBUG.handlePointerLeave: no event'
-    );
-    if (this.hoveredLine == null && this.hoveredToken == null) {
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development'
+    ) {
       debugLogIfEnabled(
         __debugPointerEvents,
         'move',
-        'FileDiff.DEBUG.handlePointerLeave: returned early, no hovered line or token'
+        'FileDiff.DEBUG.handlePointerLeave: no event'
       );
+    }
+    if (this.hoveredLine == null && this.hoveredToken == null) {
+      if (
+        typeof process !== 'undefined' &&
+        process.env.NODE_ENV === 'development'
+      ) {
+        debugLogIfEnabled(
+          __debugPointerEvents,
+          'move',
+          'FileDiff.DEBUG.handlePointerLeave: returned early, no hovered line or token'
+        );
+      }
       return;
     }
+    this.endHover(event);
+  };
+
+  // Ends hover: tells the host the pointer left the hovered token and line,
+  // then places the gutter utility as if nothing is hovered.
+  private endHover(event: PointerEvent): void {
+    if (this.hoveredLine == null && this.hoveredToken == null) {
+      return;
+    }
+    const { onTokenLeave, onLineLeave } = this.options;
     if (this.hoveredToken != null) {
-      this.options.onTokenLeave?.(this.hoveredToken, event);
+      onTokenLeave?.(this.hoveredToken, event);
       this.clearHoveredToken();
     }
 
     if (this.hoveredLine != null) {
-      this.options.onLineLeave?.({
+      onLineLeave?.({
         ...this.hoveredLine,
         event,
       } as PointerEventEnterLeaveProps<TMode>);
       this.clearHoveredLine();
     }
     this.placeUtility();
-  };
+  }
 
   private handlePointerEvent({ eventType, event }: HandlePointerEventProps) {
     const { __debugPointerEvents } = this.options;
     const composedPath = event.composedPath();
-    debugLogIfEnabled(
-      __debugPointerEvents,
-      eventType,
-      'FileDiff.DEBUG.handlePointerEvent:',
-      { eventType, composedPath }
-    );
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development'
+    ) {
+      debugLogIfEnabled(
+        __debugPointerEvents,
+        eventType,
+        'FileDiff.DEBUG.handlePointerEvent:',
+        { eventType, composedPath }
+      );
+    }
     const target = this.resolvePointerTarget(composedPath);
-    debugLogIfEnabled(
-      __debugPointerEvents,
-      eventType,
-      'FileDiff.DEBUG.handlePointerEvent: resolvePointerTarget result:',
-      target
-    );
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development'
+    ) {
+      debugLogIfEnabled(
+        __debugPointerEvents,
+        eventType,
+        'FileDiff.DEBUG.handlePointerEvent: resolvePointerTarget result:',
+        target
+      );
+    }
 
     const {
       onLineClick,
@@ -486,6 +634,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       onTokenClick,
       onTokenEnter,
       onTokenLeave,
+      onLineExpand,
       onHunkExpand,
       onMergeConflictActionClick,
     } = this.options;
@@ -547,11 +696,17 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
           onMergeConflictActionClick(target);
           break;
         }
+        if (isLineExpandPointerTarget(target)) {
+          onLineExpand?.(target.expansion);
+          break;
+        }
         if (isExpandoPointerTarget(target) && onHunkExpand != null) {
+          const all = target.all || event.shiftKey;
           onHunkExpand(
             target.hunkIndex,
-            target.all || event.shiftKey ? 'both' : target.direction,
-            target.all || event.shiftKey ? Number.POSITIVE_INFINITY : undefined
+            all ? 'both' : target.direction,
+            all ? Number.POSITIVE_INFINITY : undefined,
+            target.side
           );
           break;
         }
@@ -561,7 +716,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
         }
 
         if (isTokenPointerTarget(target) && onTokenClick != null) {
-          onTokenClick(this.toTokenEventBaseProps(target), event as MouseEvent);
+          onTokenClick(this.toTokenEventBaseProps(target), event);
         }
 
         const eventBase = this.toEventBaseProps(target);
@@ -592,6 +747,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       onTokenClick,
       onTokenEnter,
       onTokenLeave,
+      onLineExpand,
       onHunkExpand,
       onMergeConflictActionClick,
       enableGutterUtility = false,
@@ -608,6 +764,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       onTokenClick != null ||
       onTokenEnter != null ||
       onTokenLeave != null ||
+      onLineExpand != null ||
       onHunkExpand != null ||
       onMergeConflictActionClick != null ||
       enableGutterUtility ||
@@ -621,42 +778,47 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       pre.addEventListener('pointerleave', this.handlePointerLeave);
       this.hasPointerListeners = true;
 
-      debugLogIfEnabled(
-        __debugPointerEvents,
-        'click',
-        'FileDiff.DEBUG.attachEventListeners: Attaching click events for:',
-        (() => {
-          const reasons: string[] = [];
-          if (
-            __debugPointerEvents === 'both' ||
-            __debugPointerEvents === 'click'
-          ) {
-            if (onLineClick != null) {
-              reasons.push('onLineClick');
+      if (
+        typeof process !== 'undefined' &&
+        process.env.NODE_ENV === 'development'
+      ) {
+        debugLogIfEnabled(
+          __debugPointerEvents,
+          'click',
+          'FileDiff.DEBUG.attachEventListeners: Attaching click events for:',
+          (() => {
+            const reasons: string[] = [];
+            if (
+              __debugPointerEvents === 'both' ||
+              __debugPointerEvents === 'click'
+            ) {
+              if (onLineClick != null) {
+                reasons.push('onLineClick');
+              }
+              if (onLineNumberClick != null) {
+                reasons.push('onLineNumberClick');
+              }
+              if (onHunkExpand != null) {
+                reasons.push('expandable hunk separators');
+              }
+              if (onMergeConflictActionClick != null) {
+                reasons.push('merge conflict actions');
+              }
             }
-            if (onLineNumberClick != null) {
-              reasons.push('onLineNumberClick');
-            }
-            if (onHunkExpand != null) {
-              reasons.push('expandable hunk separators');
-            }
-            if (onMergeConflictActionClick != null) {
-              reasons.push('merge conflict actions');
-            }
-          }
-          return reasons;
-        })()
-      );
-      debugLogIfEnabled(
-        __debugPointerEvents,
-        'move',
-        'FileDiff.DEBUG.attachEventListeners: Attaching pointer move event'
-      );
-      debugLogIfEnabled(
-        __debugPointerEvents,
-        'move',
-        'FileDiff.DEBUG.attachEventListeners: Attaching pointer leave event'
-      );
+            return reasons;
+          })()
+        );
+        debugLogIfEnabled(
+          __debugPointerEvents,
+          'move',
+          'FileDiff.DEBUG.attachEventListeners: Attaching pointer move event'
+        );
+        debugLogIfEnabled(
+          __debugPointerEvents,
+          'move',
+          'FileDiff.DEBUG.attachEventListeners: Attaching pointer leave event'
+        );
+      }
     } else if (!shouldAttachPointerListeners && this.hasPointerListeners) {
       pre.removeEventListener('click', this.handlePointerClick);
       pre.removeEventListener('pointerdown', this.handlePointerDown);
@@ -758,7 +920,11 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       return;
     }
 
-    event.preventDefault();
+    // Intentionally no preventDefault here. The line-number gutter uses
+    // `user-select: none`, so a drag that starts on it never begins a native
+    // text selection. Calling preventDefault would also cancel the browser's
+    // native focus change, which stops a focusable host wrapper from receiving
+    // focus (and the keyboard events it needs) when a line number is clicked.
     const { lineNumber, eventSide, lineIndex } = pointerInfo;
 
     if (event.shiftKey && this.selectedRange != null) {
@@ -818,7 +984,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
   }
 
   private startGutterSelectionFromPointerDown(event: PointerEvent): void {
-    const { enableLineSelection = false, onGutterUtilityClick } = this.options;
+    const { onGutterUtilityClick } = this.options;
     if (onGutterUtilityClick == null) {
       return;
     }
@@ -844,19 +1010,16 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       anchor,
       current: point,
     };
-    if (enableLineSelection) {
-      this.selectionAnchor = {
-        lineNumber: anchor.lineNumber,
-        side: anchor.side,
-      };
-      this.updateSelection(point.lineNumber, point.side, false);
-      this.notifySelectionStart(this.getCurrentSelectionRange());
-    }
+    this.selectionAnchor = {
+      lineNumber: anchor.lineNumber,
+      side: anchor.side,
+    };
+    this.updateSelection(point.lineNumber, point.side, false);
+    this.notifySelectionStart(this.getCurrentSelectionRange());
     this.attachDocumentPointerListeners();
   }
 
   private handleDocumentPointerMove = (event: PointerEvent): void => {
-    const { enableLineSelection = false } = this.options;
     switch (this.pointerSession.mode) {
       case 'idle':
         return;
@@ -872,9 +1035,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
           return;
         }
         this.pointerSession.current = point;
-        if (enableLineSelection === true) {
-          this.updateSelection(point.lineNumber, point.side);
-        }
+        this.updateSelection(point.lineNumber, point.side);
         return;
       }
       case 'selecting': {
@@ -928,12 +1089,13 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
   };
 
   private handleDocumentPointerUp = (event: PointerEvent): void => {
-    const { enableLineSelection = false, onGutterUtilityClick } = this.options;
+    const { onGutterUtilityClick } = this.options;
     switch (this.pointerSession.mode) {
       case 'idle':
         return;
       case 'gutterSelecting': {
-        if (event.pointerId !== this.pointerSession.pointerId) {
+        const { pointerSession: session } = this;
+        if (event.pointerId !== session.pointerId) {
           return;
         }
         event.preventDefault();
@@ -941,23 +1103,20 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
           source: 'coordinates-first',
         });
         if (point != null) {
-          this.pointerSession.current = point;
-          if (enableLineSelection) {
-            this.updateSelection(point.lineNumber, point.side);
-          }
+          session.current = point;
+          this.updateSelection(point.lineNumber, point.side);
         }
-        onGutterUtilityClick?.(
-          this.buildSelectedLineRange(
-            this.pointerSession.anchor,
-            this.pointerSession.current
-          )
+        // Keep the completed gesture stable when callbacks synchronously
+        // replace the manager's controlled or uncontrolled selection.
+        const completedRange = this.buildSelectedLineRange(
+          session.anchor,
+          session.current
         );
+        onGutterUtilityClick?.({ ...completedRange });
         this.selectionAnchor = undefined;
-        if (enableLineSelection) {
-          this.notifySelectionEnd(this.getCurrentSelectionRange());
-          this.notifySelectionCommitted();
-          this.clearProposedSelection();
-        }
+        this.notifySelectionEnd(completedRange);
+        this.notifySelectionCommitted(completedRange);
+        this.clearProposedSelection();
         this.clearPointerSession();
         this.detachDocumentPointerListeners();
         return;
@@ -972,7 +1131,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
         this.clearPendingSingleLineState();
         this.detachDocumentPointerListeners();
         this.notifySelectionEnd(this.getCurrentSelectionRange());
-        this.notifySelectionCommitted();
+        this.notifySelectionCommitted(this.getCurrentSelectionRange());
         this.clearProposedSelection();
         return;
       }
@@ -985,7 +1144,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
         this.detachDocumentPointerListeners();
         this.clearPointerSession();
         this.notifySelectionEnd(this.getCurrentSelectionRange());
-        this.notifySelectionCommitted();
+        this.notifySelectionCommitted(this.getCurrentSelectionRange());
         this.clearProposedSelection();
       }
     }
@@ -1073,7 +1232,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       this.gutterUtilitySlot = undefined;
       if (this.gutterUtilityButton == null) {
         const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = toHtml(createGutterUtilityElement());
+        tempDiv.innerHTML = hastToHtml(createGutterUtilityElement());
         const utilityButton = tempDiv.firstElementChild;
         if (!(utilityButton instanceof HTMLButtonElement)) {
           throw new Error(
@@ -1128,16 +1287,27 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     return true;
   }
 
+  // Shows the utility on a line, moving it only when the line changes.
   private showUtilityOnLine(line: EventBaseProps<TMode>): void {
-    if (this.gutterUtilityContainer == null) {
+    const { gutterUtilityContainer } = this;
+    if (gutterUtilityContainer == null) {
       return;
     }
     this.gutterUtilityLine = line;
-    line.numberElement.appendChild(this.gutterUtilityContainer);
+    gutterUtilityContainer.style.visibility = '';
+    if (gutterUtilityContainer.parentNode !== line.numberElement) {
+      line.numberElement.appendChild(gutterUtilityContainer);
+    }
   }
 
+  // Hides the utility where it sits instead of detaching it. Hover can end in
+  // the middle of a mouse drag, and Safari crashes when a slot is added or
+  // removed during one: https://bugs.webkit.org/show_bug.cgi?id=330739
   private hideUtility(): void {
-    this.gutterUtilityContainer?.remove();
+    const { gutterUtilityContainer } = this;
+    if (gutterUtilityContainer != null) {
+      gutterUtilityContainer.style.visibility = 'hidden';
+    }
     this.gutterUtilityLine = undefined;
   }
 
@@ -1377,6 +1547,21 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
   private pathFromAnnotationSlot(
     element: Element
   ): (EventTarget | undefined)[] | undefined {
+    // Don't trust the slot name for the line number: during an edit session
+    // an annotation keeps its original name while edits move it to other
+    // lines, so a name like "annotation-20" can point at a line the
+    // annotation left long ago. The code row directly above the annotation
+    // row always reflects where it sits now, so read the line from there and
+    // parse the name only as a fallback.
+    const annotationRow = annotationRowFromSlot(element);
+    const annotatedLine = annotationRow?.previousElementSibling;
+    if (
+      annotatedLine instanceof HTMLElement &&
+      (annotatedLine.hasAttribute('data-line') ||
+        annotatedLine.hasAttribute('data-column-number'))
+    ) {
+      return getElementPath(annotatedLine);
+    }
     const point = selectionPointFromAnnotationSlotName(
       getAnnotationSlotName(element)
     );
@@ -1455,13 +1640,13 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     ) {
       return;
     }
+    this.selectedRangeHighlightSide = undefined;
+    this.selectedRangeLineNumberOnly = false;
     if (this.options.controlledSelection === true) {
       this.proposedSelectedRange = nextRange;
     } else {
       this.selectedRange = nextRange;
-      this.queuedSelectionRender ??= requestAnimationFrame(
-        this.renderSelection
-      );
+      queueRender(this.renderSelection);
     }
     this.placeUtility();
     if (emitChange) {
@@ -1493,55 +1678,205 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
       : undefined;
   }
 
-  private renderSelection = (): void => {
-    if (this.queuedSelectionRender != null) {
-      cancelAnimationFrame(this.queuedSelectionRender);
-      this.queuedSelectionRender = undefined;
+  // Resolve selected lines and the editor active line together while their DOM
+  // attributes retain independent rendered snapshots.
+  private getSelectionRenderState(): SelectionRenderState {
+    return {
+      selectedLines: {
+        range: this.selectedRange,
+        highlightSide: this.selectedRangeHighlightSide,
+        lineNumberOnly: this.selectedRangeLineNumberOnly,
+      },
+      editorActiveLine: {
+        range:
+          this.editorActiveLine == null
+            ? null
+            : {
+                start: this.editorActiveLine,
+                end: this.editorActiveLine,
+                side: this.editorActiveLineSide,
+              },
+        highlightSide: this.editorActiveLineSide,
+        lineNumberOnly: this.editorLineNumberOnly,
+      },
+    };
+  }
+
+  // Resolve a desired line range before touching the last successful DOM
+  // state, so a transient line-index mismatch leaves that rendering intact and
+  // dirty.
+  private resolveLineRenderRange(
+    state: LineRenderState,
+    split: boolean,
+    source: 'selected-lines' | 'editor-active-line'
+  ): { start: number; end: number } | undefined {
+    if (state.range == null) {
+      return undefined;
     }
+    const rowRange = this.getIndexesFromSelection(state.range, split);
+    if (rowRange == null) {
+      console.error({ rowRange, range: state.range });
+      throw new Error(
+        `InteractionManager.renderSelection: No valid ${source} rowRange`
+      );
+    }
+    return rowRange;
+  }
+
+  // Validate every code column that will receive changed attributes before
+  // clearing either channel's previous rendering.
+  private getLineRenderColumns(
+    selectedLines: LineRenderState | undefined,
+    selectedRowRange: { start: number; end: number } | undefined,
+    editorActiveLine: LineRenderState | undefined,
+    editorRowRange: { start: number; end: number } | undefined
+  ): LineRenderColumn[] {
     if (
       this.pre == null ||
-      this.renderedSelectionRange === this.selectedRange
+      (selectedRowRange == null && editorRowRange == null)
     ) {
-      return;
-    }
-
-    const allSelected = this.pre.querySelectorAll('[data-selected-line]');
-    for (const element of allSelected) {
-      element.removeAttribute('data-selected-line');
-    }
-
-    this.renderedSelectionRange = this.selectedRange;
-    if (this.selectedRange == null) {
-      return;
+      return [];
     }
 
     const { children: codeElements } = this.pre;
-    if (codeElements.length === 0) {
-      return;
-    }
     if (codeElements.length > 2) {
       console.error(codeElements);
       throw new Error(
         'InteractionManager.renderSelection: Somehow there are more than 2 code elements...'
       );
     }
-    const split = this.pre.getAttribute('data-diff-type') === 'split';
-    const rowRange = this.getIndexesFromSelection(this.selectedRange, split);
-    if (rowRange == null) {
-      console.error({ rowRange, selectedRange: this.selectedRange });
-      throw new Error('InteractionManager.renderSelection: No valid rowRange');
-    }
-    const isSingle = rowRange.start === rowRange.end;
-    const first = Math.min(rowRange.start, rowRange.end);
-    const last = Math.max(rowRange.start, rowRange.end);
+
+    const columns: LineRenderColumn[] = [];
     for (const code of codeElements) {
+      const side: SelectionSide | undefined = code.hasAttribute(
+        'data-deletions'
+      )
+        ? 'deletions'
+        : code.hasAttribute('data-additions')
+          ? 'additions'
+          : undefined;
+      const renderSelectedLines =
+        selectedLines != null &&
+        selectedRowRange != null &&
+        (selectedLines.highlightSide == null ||
+          side == null ||
+          selectedLines.highlightSide === side);
+      const renderEditorActiveLine =
+        editorActiveLine != null &&
+        editorRowRange != null &&
+        (editorActiveLine.highlightSide == null ||
+          side == null ||
+          editorActiveLine.highlightSide === side);
+      if (!renderSelectedLines && !renderEditorActiveLine) {
+        continue;
+      }
+
       const [gutter, content] = code.children;
-      const len = content.children.length;
-      if (len !== gutter.children.length) {
+      if (
+        !(gutter instanceof HTMLElement) ||
+        !(content instanceof HTMLElement)
+      ) {
+        throw new Error(
+          'InteractionManager.renderSelection: missing gutter or content element'
+        );
+      }
+      if (content.children.length !== gutter.children.length) {
         throw new Error(
           'InteractionManager.renderSelection: gutter and content children dont match, something is wrong'
         );
       }
+      columns.push({
+        content,
+        gutter,
+        renderEditorActiveLine,
+        renderSelectedLines,
+      });
+    }
+    return columns;
+  }
+
+  private renderSelection = (): void => {
+    dequeueRender(this.renderSelection);
+    const renderState = this.getSelectionRenderState();
+    if (this.pre == null) {
+      return;
+    }
+    const { editorActiveLine, selectedLines } = renderState;
+    const selectedLinesChanged = !areLineRenderStatesEqual(
+      this.renderedSelectedLinesState,
+      selectedLines
+    );
+    const editorActiveLineChanged = !areLineRenderStatesEqual(
+      this.renderedEditorActiveLineState,
+      editorActiveLine
+    );
+    if (!selectedLinesChanged && !editorActiveLineChanged) {
+      return;
+    }
+
+    // A changed channel remains explicitly dirty until its DOM update finishes,
+    // which lets an identical write retry after a transient render failure.
+    if (selectedLinesChanged) {
+      this.renderedSelectedLinesState = undefined;
+    }
+    if (editorActiveLineChanged) {
+      this.renderedEditorActiveLineState = undefined;
+    }
+
+    const split = this.pre.getAttribute('data-diff-type') === 'split';
+    const selectedRowRange = !selectedLinesChanged
+      ? undefined
+      : this.resolveLineRenderRange(selectedLines, split, 'selected-lines');
+    const editorRowRange = !editorActiveLineChanged
+      ? undefined
+      : this.resolveLineRenderRange(
+          editorActiveLine,
+          split,
+          'editor-active-line'
+        );
+    const columns = this.getLineRenderColumns(
+      selectedLinesChanged ? selectedLines : undefined,
+      selectedRowRange,
+      editorActiveLineChanged ? editorActiveLine : undefined,
+      editorRowRange
+    );
+    const selectedLinesComplete =
+      selectedLines.range == null ||
+      columns.some((column) => column.renderSelectedLines);
+    const editorActiveLineComplete =
+      editorActiveLine.range == null ||
+      columns.some((column) => column.renderEditorActiveLine);
+
+    if (selectedLinesChanged) {
+      this.clearMarks('data-selected-line', this.markedSelectedElements);
+      this.markedSelectedElements = [];
+    }
+    if (editorActiveLineChanged) {
+      this.clearMarks(
+        'data-editor-active-line',
+        this.markedEditorActiveElements
+      );
+      this.markedEditorActiveElements = [];
+    }
+
+    const selectedFirst =
+      selectedRowRange == null
+        ? undefined
+        : Math.min(selectedRowRange.start, selectedRowRange.end);
+    const selectedLast =
+      selectedRowRange == null
+        ? undefined
+        : Math.max(selectedRowRange.start, selectedRowRange.end);
+    const selectedIsSingle = selectedFirst === selectedLast;
+    const editorLineIndex = editorRowRange?.start;
+    for (const column of columns) {
+      const { content, gutter, renderEditorActiveLine, renderSelectedLines } =
+        column;
+      const finalLineIndex = Math.max(
+        renderSelectedLines ? (selectedLast ?? -Infinity) : -Infinity,
+        renderEditorActiveLine ? (editorLineIndex ?? -Infinity) : -Infinity
+      );
+      const len = content.children.length;
       for (let i = 0; i < len; i++) {
         const contentElement = content.children[i];
         const gutterElement = gutter.children[i];
@@ -1553,52 +1888,93 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
         }
 
         const lineIndex = this.parseLineIndex(contentElement, split);
-        if ((lineIndex ?? 0) > last) {
+        if ((lineIndex ?? 0) > finalLineIndex) {
           break;
         }
-        if (lineIndex == null || lineIndex < first) {
+        if (lineIndex == null) {
           continue;
         }
-        let attributeValue = isSingle
-          ? 'single'
-          : lineIndex === first
-            ? 'first'
-            : lineIndex === last
-              ? 'last'
-              : '';
-        contentElement.setAttribute('data-selected-line', attributeValue);
-        gutterElement.setAttribute('data-selected-line', attributeValue);
         if (
-          gutterElement.nextSibling instanceof HTMLElement &&
-          contentElement.nextSibling instanceof HTMLElement &&
-          (contentElement.nextSibling.hasAttribute('data-line-annotation') ||
-            contentElement.nextSibling.hasAttribute(
-              'data-merge-conflict-actions'
-            ))
+          renderSelectedLines &&
+          selectedFirst != null &&
+          selectedLast != null &&
+          lineIndex >= selectedFirst &&
+          lineIndex <= selectedLast
         ) {
-          if (isSingle) {
-            attributeValue = 'last';
-            contentElement.setAttribute('data-selected-line', 'first');
-          } else if (lineIndex === first) {
-            attributeValue = '';
-          } else if (lineIndex === last) {
-            contentElement.setAttribute('data-selected-line', '');
+          let attributeValue = selectedIsSingle
+            ? 'single'
+            : lineIndex === selectedFirst
+              ? 'first'
+              : lineIndex === selectedLast
+                ? 'last'
+                : '';
+          this.markSelected(gutterElement, attributeValue);
+          // A number-only highlight marks just the gutter number, leaving the
+          // line background and any annotation rows untouched.
+          if (!selectedLines.lineNumberOnly) {
+            this.markSelected(contentElement, attributeValue);
+            if (
+              gutterElement.nextSibling instanceof HTMLElement &&
+              contentElement.nextSibling instanceof HTMLElement &&
+              (contentElement.nextSibling.hasAttribute(
+                'data-line-annotation'
+              ) ||
+                contentElement.nextSibling.hasAttribute(
+                  'data-merge-conflict-actions'
+                ))
+            ) {
+              if (selectedIsSingle) {
+                attributeValue = 'last';
+                this.markSelected(contentElement, 'first');
+              } else if (lineIndex === selectedFirst) {
+                attributeValue = '';
+              } else if (lineIndex === selectedLast) {
+                this.markSelected(contentElement, '');
+              }
+              this.markSelected(contentElement.nextSibling, attributeValue);
+              this.markSelected(gutterElement.nextSibling, attributeValue);
+            }
           }
-          contentElement.nextSibling.setAttribute(
-            'data-selected-line',
-            attributeValue
-          );
-          gutterElement.nextSibling.setAttribute(
-            'data-selected-line',
-            attributeValue
-          );
+        }
+        if (renderEditorActiveLine && lineIndex === editorLineIndex) {
+          this.markEditorActive(gutterElement);
+          if (!editorActiveLine.lineNumberOnly) {
+            this.markEditorActive(contentElement);
+          }
         }
       }
     }
+
+    if (selectedLinesChanged && selectedLinesComplete) {
+      this.renderedSelectedLinesState = selectedLines;
+    }
+    if (editorActiveLineChanged && editorActiveLineComplete) {
+      this.renderedEditorActiveLineState = editorActiveLine;
+    }
   };
 
-  private notifySelectionCommitted(): void {
-    this.options.onLineSelected?.(this.getCurrentSelectionRange() ?? null);
+  // Removes a mark from the elements carrying it: the ones marked here, or,
+  // before anything was marked, whatever the markup came with.
+  private clearMarks(attribute: string, marked: Element[] | undefined): void {
+    const elements =
+      marked ?? this.pre?.querySelectorAll(`[${attribute}]`) ?? [];
+    for (const element of elements) {
+      element.removeAttribute(attribute);
+    }
+  }
+
+  private markSelected(element: Element, value: string): void {
+    element.setAttribute('data-selected-line', value);
+    this.markedSelectedElements?.push(element);
+  }
+
+  private markEditorActive(element: Element): void {
+    element.setAttribute('data-editor-active-line', '');
+    this.markedEditorActiveElements?.push(element);
+  }
+
+  private notifySelectionCommitted(range: SelectedLineRange | null): void {
+    this.options.onLineSelected?.(range);
   }
 
   private notifySelectionChangeDelta(): void {
@@ -1707,6 +2083,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     let tokenElement: HTMLElement | undefined;
     let tokenInfo: TokenCache | undefined;
     let expandInfo: ExpandCache | undefined;
+    let lineExpansion: LineExpansion | undefined;
     let lineNumber: number | undefined;
     let mergeConflictActionTarget: MergeConflictActionTarget | undefined;
 
@@ -1790,6 +2167,17 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
         continue;
       }
 
+      if (element.hasAttribute('data-expand-line')) {
+        const { additionLineNumber, deletionLineNumber } = element.dataset;
+        lineExpansion = {
+          additionLineNumber:
+            additionLineNumber != null ? Number(additionLineNumber) : undefined,
+          deletionLineNumber:
+            deletionLineNumber != null ? Number(deletionLineNumber) : undefined,
+        };
+        continue;
+      }
+
       if (
         expandInfo == null &&
         (element.hasAttribute('data-expand-button') ||
@@ -1830,7 +2218,7 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     }
 
     if (mergeConflictActionTarget != null) {
-      return mergeConflictActionTarget as ResolvedPointerTarget<TMode>;
+      return mergeConflictActionTarget;
     }
 
     if (expandInfo?.hunkIndex != null) {
@@ -1839,7 +2227,11 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
         hunkIndex: expandInfo.hunkIndex,
         direction: expandInfo.direction,
         all: expandInfo.all,
-      } as ResolvedPointerTarget<TMode>;
+        side:
+          codeElement?.hasAttribute('data-additions') === true
+            ? 'additions'
+            : 'deletions',
+      };
     }
 
     lineElement ??=
@@ -1869,6 +2261,23 @@ export class InteractionManager<TMode extends InteractionManagerMode> {
     }
 
     const splitLineIndex = this.parseLineIndex(lineElement, this.isSplitDiff());
+
+    if (lineExpansion != null) {
+      return {
+        kind: 'expand-line',
+        lineType,
+        lineElement,
+        lineNumber,
+        numberColumn,
+        numberElement,
+        side:
+          this.mode === 'file'
+            ? undefined
+            : getAnnotationSide(lineType, codeElement),
+        splitLineIndex,
+        expansion: lineExpansion,
+      } as ResolvedPointerTarget<TMode>;
+    }
 
     if (tokenInfo != null) {
       if (this.mode === 'file') {
@@ -1976,11 +2385,8 @@ export function pluckInteractionOptions<TMode extends InteractionManagerMode>(
     onLineSelectionChange,
     onLineSelectionEnd,
   }: InteractionPluckOptions<TMode>,
-  onHunkExpand?: (
-    hunkIndex: number,
-    direction: ExpansionDirections,
-    expansionLineCountOverride?: number
-  ) => unknown,
+  onLineExpand?: (target: LineExpansion) => void,
+  onHunkExpand?: InteractionManagerOptions<TMode>['onHunkExpand'],
   getLineIndex?: GetLineIndexUtility,
   onMergeConflictActionClick?: (target: MergeConflictActionTarget) => void
 ): InteractionManagerOptions<TMode> {
@@ -1995,6 +2401,7 @@ export function pluckInteractionOptions<TMode extends InteractionManagerMode>(
     lineHoverHighlight,
 
     onGutterUtilityClick,
+    onLineExpand,
     onHunkExpand,
     onMergeConflictActionClick,
     onLineClick,
@@ -2050,7 +2457,17 @@ function isTokenPointerTarget<TMode extends InteractionManagerMode>(
 function isHoverableLinePointerTarget<TMode extends InteractionManagerMode>(
   target: ResolvedPointerTarget<TMode> | undefined
 ): target is HoverableLinePointerTarget<TMode> {
-  return isLinePointerTarget(target) || isTokenPointerTarget(target);
+  return (
+    isLinePointerTarget(target) ||
+    isTokenPointerTarget(target) ||
+    isLineExpandPointerTarget(target)
+  );
+}
+
+function isLineExpandPointerTarget<TMode extends InteractionManagerMode>(
+  target: ResolvedPointerTarget<TMode> | undefined
+): target is ResolvedLineExpandTarget<TMode> {
+  return target != null && 'kind' in target && target.kind === 'expand-line';
 }
 
 function isExpandoPointerTarget<TMode extends InteractionManagerMode>(
@@ -2112,6 +2529,20 @@ function closestSelectableRow(element: Element): HTMLElement | undefined {
     : undefined;
 }
 
+// Resolve the shadow annotation row an event target projects into, from
+// either slotted light-DOM content or the slot element itself.
+function annotationRowFromSlot(element: Element): HTMLElement | undefined {
+  const slotted = element.closest('[slot^="annotation-"]');
+  const slot =
+    slotted instanceof HTMLElement && slotted.assignedSlot != null
+      ? slotted.assignedSlot
+      : element.tagName === 'SLOT'
+        ? element
+        : undefined;
+  const row = slot?.closest('[data-line-annotation]');
+  return row instanceof HTMLElement ? row : undefined;
+}
+
 function getAnnotationSlotName(element: Element): string | undefined {
   const slottedElement = element.closest('[slot^="annotation-"]');
   if (slottedElement instanceof HTMLElement) {
@@ -2141,7 +2572,7 @@ function selectionPointFromAnnotationSlotName(
   }
 
   const lineNumber = Number.parseInt(match[2], 10);
-  if (!Number.isFinite(lineNumber)) {
+  if (!Number.isFinite(lineNumber) || lineNumber <= 0) {
     return undefined;
   }
 
@@ -2160,6 +2591,27 @@ function hasElementFromPoint(
     value != null &&
     typeof (value as Partial<ElementFromPointRoot>).elementFromPoint ===
       'function'
+  );
+}
+
+function areSelectionRangesEqual(
+  first: SelectedLineRange | null,
+  second: SelectedLineRange | null
+): boolean {
+  return (
+    first === second ||
+    areSelectionsEqual(first ?? undefined, second ?? undefined)
+  );
+}
+
+function areLineRenderStatesEqual(
+  first: LineRenderState | undefined,
+  second: LineRenderState
+): boolean {
+  return (
+    first?.highlightSide === second.highlightSide &&
+    first?.lineNumberOnly === second.lineNumberOnly &&
+    areSelectionRangesEqual(first?.range ?? null, second.range)
   );
 }
 
@@ -2193,26 +2645,6 @@ function getLineTypeFromElement(element: HTMLElement): LineTypes | undefined {
     default:
       return undefined;
   }
-}
-
-function isGutterUtilityPath(path: (EventTarget | undefined)[]): boolean {
-  for (const element of path) {
-    if (!(element instanceof HTMLElement)) {
-      continue;
-    }
-    if (
-      element.hasAttribute('data-utility-button') ||
-      element.hasAttribute('data-gutter-utility-slot') ||
-      // Custom React/DOM utilities are slotted into the same utility surface,
-      // so treat both the assigned content and the slot node itself as
-      // utility hits.
-      element.getAttribute('slot') === 'gutter-utility-slot' ||
-      element.getAttribute('name') === 'gutter-utility-slot'
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function debugLogIfEnabled(

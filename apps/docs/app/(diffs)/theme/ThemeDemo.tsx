@@ -13,10 +13,17 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { useTheme } from '@/components/theme-provider';
 import { ButtonGroup, ButtonGroupItem } from '@/components/ui/button-group';
+import { DEFAULT_PARSE_DIFF_OPTIONS } from '@/lib/preferredDiffLib';
+import { getPreferredHighlighter } from '@/lib/preferredHighlighter';
+import { useOnValueChange } from '@/lib/useOnValueChange';
 import { cn } from '@/lib/utils';
 
-// Preload themes at module level for earliest possible start
+// Preload themes at module level for earliest possible start. The server keeps
+// its default highlighter; the browser names the docs backend so this preload
+// can't claim the shared highlighter for shiki-js.
 void preloadHighlighter({
+  preferredHighlighter:
+    typeof window !== 'undefined' ? getPreferredHighlighter() : undefined,
   themes: [
     'pierre-dark',
     'pierre-dark-soft',
@@ -310,10 +317,13 @@ interface WorkingFile {
 }
 
 export function ThemeDemo() {
-  const { resolvedTheme } = useTheme();
-  const [colorMode, setColorMode] = useState<'light' | 'dark'>('dark');
+  const { resolvedColorScheme } = useTheme();
+  // Seed from the resolved scheme when it is already known (a fresh client
+  // mount); the change tracking below covers hydration and later flips.
+  const [colorMode, setColorMode] = useState<'light' | 'dark'>(
+    () => resolvedColorScheme ?? 'dark'
+  );
   const [activeTab, setActiveTab] = useState<TabId>('typescript');
-  const [mounted, setMounted] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
@@ -332,7 +342,8 @@ export function ThemeDemo() {
       workingFiles.map((wf) => {
         const diff = parseDiffFromFile(
           { name: wf.name, contents: wf.oldContents },
-          { name: wf.name, contents: wf.newContents }
+          { name: wf.name, contents: wf.newContents },
+          DEFAULT_PARSE_DIFF_OPTIONS
         );
         const hasChanges = diff.hunks.some((hunk) =>
           hunk.hunkContent.some((content) => content.type === 'change')
@@ -348,13 +359,17 @@ export function ThemeDemo() {
     [workingFiles]
   );
 
-  // Sync with system theme on mount
-  useEffect(() => {
-    setMounted(true);
-    if (resolvedTheme === 'light' || resolvedTheme === 'dark') {
-      setColorMode(resolvedTheme);
-    }
-  }, [resolvedTheme]);
+  // Seeded with the current scheme: the useState initializer above already
+  // covers a mount that knows it, so only later changes need to run.
+  useOnValueChange(
+    resolvedColorScheme,
+    (scheme) => {
+      if (scheme === 'light' || scheme === 'dark') {
+        setColorMode(scheme);
+      }
+    },
+    resolvedColorScheme
+  );
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -460,7 +475,7 @@ export function ThemeDemo() {
     );
   };
 
-  if (!mounted) {
+  if (resolvedColorScheme == null) {
     return (
       <div className="aspect-[16/10] w-full animate-pulse rounded-lg bg-neutral-200 dark:bg-neutral-800" />
     );
@@ -632,6 +647,7 @@ export function ThemeDemo() {
                       key={fileData.id}
                       fileDiff={fileData.diff}
                       options={{
+                        parseDiffOptions: DEFAULT_PARSE_DIFF_OPTIONS,
                         theme: themeName,
                         themeType: colorMode,
                         diffStyle: 'unified',

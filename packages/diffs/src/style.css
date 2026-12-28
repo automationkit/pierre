@@ -26,6 +26,8 @@
     --diffs-modified-dark: #69b1ff;
     --diffs-deleted-light: #ff2e3f;
     --diffs-deleted-dark: #ff6762;
+    --diffs-warning-light: #d5a910;
+    --diffs-warning-dark: #ffd452;
 
     /*
     // Available CSS Color Overrides
@@ -34,6 +36,7 @@
     --diffs-bg-context-override
     --diffs-bg-context-gutter-override
     --diffs-bg-separator-override
+    --diffs-bg-caret-override
 
     --diffs-fg-number-override
     --diffs-fg-number-addition-override
@@ -64,12 +67,21 @@
     --diffs-bg-selection-override
     --diffs-bg-selection-number-override
 
+    // Search Match Color Overrides (find/replace)
+    --diffs-fg-search-match-override
+    --diffs-fg-search-match-current-override
+    --diffs-bg-search-match-override
+    --diffs-bg-search-match-current-override
+
     // Available CSS Layout Overrides
     --diffs-gap-inline
     --diffs-gap-block
     --diffs-gap-style
     --diffs-scrollbar-gutter-override
     --diffs-tab-size
+    --diffs-popover-gap (edit mode: inset for edge-clamped popovers)
+    --diffs-search-panel-inset-top (find panel distance from the top edge)
+    --diffs-search-panel-inset-right (find panel distance from the right edge)
     */
 
     color-scheme: light dark;
@@ -209,6 +221,61 @@
       color-mix(in lab, var(--diffs-selection-base) 65%, var(--diffs-mixer)),
       color-mix(in lab, var(--diffs-selection-base) 75%, var(--diffs-mixer))
     );
+    /* Prefer the active theme's VS Code find colors. The opaque fallbacks use
+       black text and remain distinct from both light and dark surfaces. */
+    --diffs-search-text-color: var(
+      --diffs-fg-search-match-override,
+      light-dark(
+        var(
+          --diffs-light-fg-search-match-theme,
+          var(--diffs-fg-search-match-theme, #000)
+        ),
+        var(
+          --diffs-dark-fg-search-match-theme,
+          var(--diffs-fg-search-match-theme, #000)
+        )
+      )
+    );
+    --diffs-search-current-text-color: var(
+      --diffs-fg-search-match-current-override,
+      light-dark(
+        var(
+          --diffs-light-fg-search-match-current-theme,
+          var(--diffs-fg-search-match-current-theme, #fff)
+        ),
+        var(
+          --diffs-dark-fg-search-match-current-theme,
+          var(--diffs-fg-search-match-current-theme, #000)
+        )
+      )
+    );
+    --diffs-search-match-color: var(
+      --diffs-bg-search-match-override,
+      light-dark(
+        var(
+          --diffs-light-bg-search-match-theme,
+          var(--diffs-bg-search-match-theme, #ffff54)
+        ),
+        var(
+          --diffs-dark-bg-search-match-theme,
+          var(--diffs-bg-search-match-theme, #ffff54)
+        )
+      )
+    );
+    --diffs-search-current-color: var(
+      --diffs-bg-search-match-current-override,
+      light-dark(
+        var(
+          --diffs-light-bg-search-match-current-theme,
+          var(--diffs-bg-search-match-current-theme, #0067b1)
+        ),
+        var(
+          --diffs-dark-bg-search-match-current-theme,
+          var(--diffs-bg-search-match-current-theme, #009fff)
+        )
+      )
+    );
+
     background-color: var(--diffs-bg);
     color: var(--diffs-fg);
   }
@@ -233,6 +300,13 @@
 
   code {
     contain: content;
+  }
+
+  input,
+  button {
+    font-family: inherit;
+    font-size: inherit;
+    line-height: inherit;
   }
 
   *,
@@ -296,7 +370,8 @@
     }
   }
 
-  [data-line] span {
+  [data-line] span,
+  [data-edit-prediction-suffix] span {
     color: light-dark(
       var(--diffs-token-light, var(--diffs-light)),
       var(--diffs-token-dark, var(--diffs-dark))
@@ -304,18 +379,6 @@
     background-color: light-dark(
       var(--diffs-token-light-bg, inherit),
       var(--diffs-token-dark-bg, inherit)
-    );
-    font-weight: light-dark(
-      var(--diffs-token-light-font-weight, inherit),
-      var(--diffs-token-dark-font-weight, inherit)
-    );
-    font-style: light-dark(
-      var(--diffs-token-light-font-style, inherit),
-      var(--diffs-token-dark-font-style, inherit)
-    );
-    text-decoration: light-dark(
-      var(--diffs-token-light-text-decoration, inherit),
-      var(--diffs-token-dark-text-decoration, inherit)
     );
   }
 
@@ -326,32 +389,27 @@
   [data-line-annotation],
   [data-no-newline],
   [data-merge-conflict],
-  [data-merge-conflict-actions] {
+  [data-merge-conflict-actions],
+  [data-editor-overlay] {
     /* Pre-fill css variables for appropriate up-mixing */
     --diffs-computed-decoration-bg: var(--diffs-bg);
-    --diffs-computed-diff-line-bg: var(--diffs-bg);
-    --diffs-computed-selected-line-bg: var(--diffs-bg);
+    --diffs-computed-diff-line-bg: var(--diffs-computed-decoration-bg);
+    --diffs-computed-selected-line-bg: var(--diffs-computed-diff-line-bg);
+    --diffs-computed-editor-active-line-bg: var(
+      --diffs-computed-selected-line-bg
+    );
+    --diffs-computed-hovered-line-bg: var(
+      --diffs-computed-editor-active-line-bg
+    );
+
+    --diffs-hover-mix-target: var(
+      --diffs-bg-hover-override,
+      var(--diffs-mixer)
+    );
+    --diffs-line-bg: var(--diffs-computed-hovered-line-bg);
 
     color: var(--diffs-fg);
     background-color: var(--diffs-line-bg, var(--diffs-bg));
-
-    @media (pointer: fine) {
-      &:where([data-hovered]) {
-        --diffs-computed-hovered-line-bg: light-dark(
-          color-mix(
-            in lab,
-            var(--diffs-computed-selected-line-bg) 97%,
-            var(--diffs-bg-hover-override, var(--diffs-mixer))
-          ),
-          color-mix(
-            in lab,
-            var(--diffs-computed-selected-line-bg) 91%,
-            var(--diffs-bg-hover-override, var(--diffs-mixer))
-          )
-        );
-        --diffs-line-bg: var(--diffs-computed-hovered-line-bg, inherit);
-      }
-    }
   }
 
   [data-line],
@@ -370,26 +428,7 @@
         --mix-deco-dark: 78%;
       }
 
-      @media (pointer: fine) {
-        &[data-hovered]:not([data-selected-line]) {
-          --mix-deco-light: 85%;
-          --mix-deco-dark: 85%;
-        }
-
-        &[data-hovered]:not(
-            [data-selected-line]
-          )[data-decoration-bg-depth='2'] {
-          --mix-deco-light: 83%;
-          --mix-deco-dark: 83%;
-        }
-
-        &[data-hovered]:not(
-            [data-selected-line]
-          )[data-decoration-bg-depth='3'] {
-          --mix-deco-light: 81%;
-          --mix-deco-dark: 81%;
-        }
-      }
+      --diffs-hover-mix-target: var(--diffs-decoration-bg);
 
       --diffs-computed-decoration-bg: light-dark(
         color-mix(
@@ -403,12 +442,6 @@
           var(--diffs-decoration-bg)
         )
       );
-      /* Lets up-select all lines */
-      --diffs-computed-diff-line-bg: var(--diffs-computed-decoration-bg);
-      --diffs-computed-selected-line-bg: var(--diffs-computed-decoration-bg);
-
-      /* Apply the appropriately computed bg line color */
-      --diffs-line-bg: var(--diffs-computed-decoration-bg);
     }
   }
 
@@ -416,9 +449,7 @@
   [data-gutter-buffer='annotation'] {
     --diffs-annotation-bg: var(--diffs-bg-context);
     --diffs-computed-decoration-bg: var(--diffs-annotation-bg);
-    --diffs-computed-diff-line-bg: var(--diffs-annotation-bg);
-    --diffs-computed-selected-line-bg: var(--diffs-annotation-bg);
-    --diffs-line-bg: var(--diffs-annotation-bg);
+    --diffs-hover-mix-target: var(--diffs-computed-editor-active-line-bg);
   }
 
   [data-merge-conflict-actions],
@@ -428,9 +459,7 @@
   [data-merge-conflict='marker-base'],
   [data-merge-conflict='marker-separator'] {
     --diffs-computed-decoration-bg: var(--diffs-bg-context);
-    --diffs-computed-diff-line-bg: var(--diffs-bg-context);
-    --diffs-computed-selected-line-bg: var(--diffs-bg-context);
-    --diffs-line-bg: var(--diffs-bg-context);
+    --diffs-hover-mix-target: var(--diffs-computed-editor-active-line-bg);
   }
 
   [data-gutter-buffer='merge-conflict-marker-start'],
@@ -447,9 +476,7 @@
         var(--conflict-bg-current-header-override, var(--diffs-addition-base))
       )
     );
-    --diffs-computed-diff-line-bg: var(--diffs-computed-decoration-bg);
-    --diffs-computed-selected-line-bg: var(--diffs-computed-decoration-bg);
-    --diffs-line-bg: var(--diffs-computed-decoration-bg);
+    --diffs-hover-mix-target: var(--diffs-computed-editor-active-line-bg);
   }
 
   [data-gutter-buffer='merge-conflict-marker-end'],
@@ -466,17 +493,13 @@
         var(--conflict-bg-incoming-header-override, var(--diffs-modified-base))
       )
     );
-    --diffs-computed-diff-line-bg: var(--diffs-computed-decoration-bg);
-    --diffs-computed-selected-line-bg: var(--diffs-computed-decoration-bg);
-    --diffs-line-bg: var(--diffs-computed-decoration-bg);
+    --diffs-hover-mix-target: var(--diffs-computed-editor-active-line-bg);
   }
 
   [data-has-merge-conflict] [data-line-annotation],
   [data-has-merge-conflict] [data-gutter-buffer='annotation'] {
     --diffs-computed-decoration-bg: var(--diffs-bg);
-    --diffs-computed-diff-line-bg: var(--diffs-bg);
-    --diffs-computed-selected-line-bg: var(--diffs-bg);
-    --diffs-line-bg: var(--diffs-bg);
+    --diffs-hover-mix-target: var(--diffs-computed-editor-active-line-bg);
   }
 
   /* We are using where here to not affect the nesting impacts later on for
@@ -505,25 +528,7 @@
           --diffs-bg-deletion-override,
           var(--diffs-deletion-base)
         );
-
-        @media (pointer: fine) {
-          &[data-hovered] {
-            --mix-light: 80%;
-            --mix-dark: 75%;
-          }
-        }
-
-        &:where([data-gutter-buffer], [data-column-number]) {
-          color: var(
-            --diffs-fg-number-deletion-override,
-            var(--diffs-deletion-base)
-          );
-
-          --diffs-diff-line-mix-target: var(
-            --diffs-bg-deletion-number-override,
-            var(--diffs-deletion-base)
-          );
-        }
+        --diffs-hover-mix-target: var(--diffs-diff-line-mix-target);
 
         --diffs-computed-diff-line-bg: light-dark(
           color-mix(
@@ -537,9 +542,6 @@
             var(--diffs-diff-line-mix-target)
           )
         );
-
-        --diffs-computed-selected-line-bg: var(--diffs-computed-diff-line-bg);
-        --diffs-line-bg: var(--diffs-computed-diff-line-bg, inherit);
       }
 
       &[data-line-type='change-addition'] {
@@ -547,25 +549,7 @@
           --diffs-bg-addition-override,
           var(--diffs-addition-base)
         );
-
-        @media (pointer: fine) {
-          &[data-hovered] {
-            --mix-light: 80%;
-            --mix-dark: 70%;
-          }
-        }
-
-        &:where([data-gutter-buffer], [data-column-number]) {
-          color: var(
-            --diffs-fg-number-addition-override,
-            var(--diffs-addition-base)
-          );
-
-          --diffs-diff-line-mix-target: var(
-            --diffs-bg-addition-number-override,
-            var(--diffs-addition-base)
-          );
-        }
+        --diffs-hover-mix-target: var(--diffs-diff-line-mix-target);
 
         --diffs-computed-diff-line-bg: light-dark(
           color-mix(
@@ -579,9 +563,6 @@
             var(--diffs-diff-line-mix-target)
           )
         );
-
-        --diffs-computed-selected-line-bg: var(--diffs-computed-diff-line-bg);
-        --diffs-line-bg: var(--diffs-computed-diff-line-bg, inherit);
       }
 
       &[data-merge-conflict='current'] {
@@ -589,25 +570,7 @@
           --conflict-bg-current-override,
           var(--diffs-addition-base)
         );
-
-        &:where([data-gutter-buffer], [data-column-number]) {
-          color: var(
-            --diffs-fg-number-addition-override,
-            var(--diffs-addition-base)
-          );
-
-          --diffs-diff-line-mix-target: var(
-            --conflict-bg-current-number-override,
-            var(--diffs-addition-base)
-          );
-        }
-
-        @media (pointer: fine) {
-          &[data-hovered] {
-            --mix-light: 80%;
-            --mix-dark: 70%;
-          }
-        }
+        --diffs-hover-mix-target: var(--diffs-diff-line-mix-target);
 
         --diffs-computed-diff-line-bg: light-dark(
           color-mix(
@@ -621,9 +584,6 @@
             var(--diffs-diff-line-mix-target)
           )
         );
-
-        --diffs-computed-selected-line-bg: var(--diffs-computed-diff-line-bg);
-        --diffs-line-bg: var(--diffs-computed-diff-line-bg, inherit);
       }
 
       &[data-merge-conflict='incoming'] {
@@ -631,22 +591,7 @@
           --conflict-bg-incoming-override,
           var(--diffs-modified-base)
         );
-
-        &:where([data-gutter-buffer], [data-column-number]) {
-          color: var(--diffs-modified-base);
-
-          --diffs-diff-line-mix-target: var(
-            --conflict-bg-incoming-number-override,
-            var(--diffs-modified-base)
-          );
-        }
-
-        @media (pointer: fine) {
-          &[data-hovered] {
-            --mix-light: 80%;
-            --mix-dark: 70%;
-          }
-        }
+        --diffs-hover-mix-target: var(--diffs-diff-line-mix-target);
 
         --diffs-computed-diff-line-bg: light-dark(
           color-mix(
@@ -660,10 +605,58 @@
             var(--diffs-diff-line-mix-target)
           )
         );
-
-        --diffs-computed-selected-line-bg: var(--diffs-computed-diff-line-bg);
-        --diffs-line-bg: var(--diffs-computed-diff-line-bg, inherit);
       }
+    }
+
+    /* Number cells of changed and conflict lines. Written with the cell
+   * attribute first so the match rejects every other element at once. */
+    [data-gutter-buffer][data-line-type='change-deletion'],
+    [data-column-number][data-line-type='change-deletion'] {
+      color: var(
+        --diffs-fg-number-deletion-override,
+        var(--diffs-deletion-base)
+      );
+
+      --diffs-diff-line-mix-target: var(
+        --diffs-bg-deletion-number-override,
+        var(--diffs-deletion-base)
+      );
+    }
+
+    [data-gutter-buffer][data-line-type='change-addition'],
+    [data-column-number][data-line-type='change-addition'] {
+      color: var(
+        --diffs-fg-number-addition-override,
+        var(--diffs-addition-base)
+      );
+
+      --diffs-diff-line-mix-target: var(
+        --diffs-bg-addition-number-override,
+        var(--diffs-addition-base)
+      );
+    }
+
+    [data-gutter-buffer][data-merge-conflict='current'],
+    [data-column-number][data-merge-conflict='current'] {
+      color: var(
+        --diffs-fg-number-addition-override,
+        var(--diffs-addition-base)
+      );
+
+      --diffs-diff-line-mix-target: var(
+        --conflict-bg-current-number-override,
+        var(--diffs-addition-base)
+      );
+    }
+
+    [data-gutter-buffer][data-merge-conflict='incoming'],
+    [data-column-number][data-merge-conflict='incoming'] {
+      color: var(--diffs-modified-base);
+
+      --diffs-diff-line-mix-target: var(
+        --conflict-bg-incoming-number-override,
+        var(--diffs-modified-base)
+      );
     }
   }
 
@@ -676,54 +669,56 @@
   [data-line-annotation],
   [data-merge-conflict],
   [data-merge-conflict-actions],
-  [data-no-newline] {
+  [data-no-newline],
+  [data-editor-overlay] {
     --diffs-selection-mix-target: var(
       --diffs-bg-selection-override,
       var(--diffs-selection-base)
     );
+    --diffs-selection-emphasis-mix-target: var(--diffs-selection-mix-target);
 
-    &:where(
+    &:where([data-editor-overlay]),
+    &[data-selected-line]:where(
         [data-line],
         [data-line-annotation],
         [data-merge-conflict],
         [data-merge-conflict-actions],
         [data-no-newline]
-      )[data-selected-line] {
+      ) {
       --mix-selection-light: 82%;
       --mix-selection-dark: 75%;
-
-      @media (pointer: fine) {
-        &[data-hovered]:not(
-            [data-merge-conflict],
-            [data-line-type='change-addition'],
-            [data-line-type='change-deletion']
-          ) {
-          --mix-selection-light: 75%;
-          --mix-selection-dark: 70%;
-        }
-      }
+      --diffs-hover-mix-target: var(--diffs-selection-mix-target);
     }
 
-    &:where([data-gutter-buffer], [data-column-number])[data-selected-line] {
+    &[data-selected-line]:where([data-gutter-buffer], [data-column-number]),
+    &[data-editor-active-line]:where([data-column-number]) {
       --mix-selection-light: 75%;
       --mix-selection-dark: 60%;
       --diffs-selection-mix-target: var(
         --diffs-bg-selection-number-override,
         var(--diffs-selection-base)
       );
-
-      @media (pointer: fine) {
-        &[data-hovered]:not(
-            [data-merge-conflict],
-            [data-line-type='change-addition'],
-            [data-line-type='change-deletion']
-          ) {
-          --mix-selection-light: 70%;
-          --mix-selection-dark: 55%;
-        }
-      }
+      --diffs-hover-mix-target: var(--diffs-selection-mix-target);
     }
 
+    /* Keep the light-theme emphasis on a selected changed line tied to its
+     * resolved diff and selection colors. */
+    &:where([data-line][data-selected-line]):is(
+        [data-line-type='change-addition'],
+        [data-line-type='change-deletion']
+      ) {
+      --diffs-selection-emphasis-mix-target: light-dark(
+        color-mix(
+          in lab,
+          var(--diffs-diff-line-mix-target, var(--diffs-selection-mix-target))
+            var(--mix-selection-light),
+          var(--diffs-selection-mix-target)
+        ),
+        var(--diffs-selection-mix-target)
+      );
+    }
+
+    &:where([data-editor-overlay]),
     &[data-selected-line] {
       --diffs-computed-selected-line-bg: light-dark(
         color-mix(
@@ -737,15 +732,48 @@
           var(--diffs-selection-mix-target)
         )
       );
-      --diffs-line-bg: var(--diffs-computed-selected-line-bg, inherit);
     }
   }
 
-  [data-gutter-buffer],
-  [data-column-number] {
-    &[data-selected-line] {
-      color: var(--diffs-selection-number-fg);
+  /* The editor's active line sits above selection, but hover remains the final
+   * line-background treatment. */
+  [data-line][data-editor-active-line],
+  [data-column-number][data-editor-active-line] {
+    --diffs-computed-editor-active-line-bg: color-mix(
+      in lab,
+      var(--diffs-computed-selected-line-bg)
+        var(--diffs-editor-active-line-source-mix, 100%),
+      var(--diffs-selection-emphasis-mix-target)
+    );
+  }
+
+  @media (pointer: fine) {
+    [data-line][data-hovered],
+    [data-gutter-buffer][data-hovered],
+    [data-column-number][data-hovered],
+    [data-line-annotation][data-hovered],
+    [data-no-newline][data-hovered],
+    [data-merge-conflict][data-hovered],
+    [data-merge-conflict-actions][data-hovered],
+    [data-editor-overlay][data-hovered] {
+      --diffs-computed-hovered-line-bg: light-dark(
+        color-mix(
+          in lab,
+          var(--diffs-computed-editor-active-line-bg) 97%,
+          var(--diffs-hover-mix-target)
+        ),
+        color-mix(
+          in lab,
+          var(--diffs-computed-editor-active-line-bg) 91%,
+          var(--diffs-hover-mix-target)
+        )
+      );
     }
+  }
+
+  [data-gutter-buffer][data-selected-line],
+  [data-column-number]:is([data-selected-line], [data-editor-active-line]) {
+    color: var(--diffs-selection-number-fg);
   }
 
   [data-no-newline] {
@@ -841,7 +869,8 @@
   [data-diffs-header] ~ [data-diff],
   [data-diffs-header] ~ [data-file] {
     [data-code],
-    &[data-overflow='wrap'] {
+    &[data-overflow='wrap'],
+    &[data-dehydrated][data-diff-type='split'][data-overflow='scroll'] {
       padding-top: 0;
     }
   }
@@ -870,15 +899,58 @@
     background-color: var(--diffs-bg);
   }
 
-  [data-diff-type='split'][data-overflow='wrap'] {
+  /* Keep per-row selectors outside this guard: :has would rescan the columns
+   * for every row. */
+  [data-overflow='scroll']:not(
+      [data-dehydrated],
+      [data-custom-styles],
+      :has(
+        > [data-code] > [contenteditable],
+        > [data-code]
+          > *
+          > :is(
+            [data-line-annotation],
+            [data-separator],
+            [data-merge-conflict],
+            [data-merge-conflict-actions]
+          )
+      )
+    )
+    > [data-code] {
+    display: flex;
+
+    > [data-gutter] {
+      display: block;
+      flex-shrink: 0;
+    }
+
+    > [data-content] {
+      display: block;
+      flex: 1 0 max-content;
+    }
+  }
+
+  /* Both split layouts that share one grid across the two columns: wrap
+   * always, and scroll while dehydrated. Scroll mode normally renders each
+   * column as its own scroll container, where paired annotation rows only get
+   * equal heights once the resize manager measures them — before hydration
+   * that measurement hasn't run, so the side hosting the annotation content
+   * would be taller and the rows below it would shift on hydration. The
+   * shared grid gives paired rows equal heights in pure CSS; the dehydrated
+   * scroll variant keeps nowrap text and clips horizontal overflow until
+   * hydration swaps in the real scroll containers. */
+  [data-diff-type='split'][data-overflow='wrap'],
+  [data-dehydrated][data-diff-type='split'][data-overflow='scroll'] {
     display: grid;
     grid-auto-flow: dense;
     grid-template-columns: repeat(2, var(--diffs-code-grid));
     padding-block: var(--diffs-gap-block, var(--diffs-gap-fallback));
 
-    [data-deletions] {
+    [data-code] {
       display: contents;
+    }
 
+    [data-deletions] {
       [data-gutter] {
         grid-column: 1;
       }
@@ -890,8 +962,6 @@
     }
 
     [data-additions] {
-      display: contents;
-
       [data-gutter] {
         grid-column: 3;
         border-left: 1px solid var(--diffs-bg);
@@ -901,6 +971,11 @@
         grid-column: 4;
       }
     }
+  }
+
+  [data-dehydrated][data-diff-type='split'][data-overflow='scroll']
+    [data-content] {
+    overflow: clip;
   }
 
   [data-overflow='scroll'] [data-gutter] {
@@ -1045,6 +1120,51 @@
     grid-template-columns: 32px 32px auto;
   }
 
+  [data-expand-line] {
+    display: inline-block;
+    width: 1.1lh;
+    height: 0.6lh;
+    padding: 0;
+    margin-inline: 0.5ch;
+    vertical-align: -0.1lh;
+    font: inherit;
+    color: var(--diffs-bg);
+    background-color: var(--diffs-fg);
+    border: 0;
+    border-radius: 6px;
+    opacity: 0.75;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+
+    &:hover {
+      opacity: 1;
+    }
+
+    &[data-search-match] {
+      color: var(--diffs-search-text-color);
+      background-color: var(--diffs-search-match-color);
+    }
+
+    &[data-search-match='current'] {
+      color: var(--diffs-search-current-text-color);
+      background-color: var(--diffs-search-current-color);
+    }
+
+    svg {
+      display: block;
+      width: 0.8lh;
+      height: 0.5lh;
+      margin: auto;
+      fill: currentColor;
+    }
+
+    &:focus-visible {
+      outline: 1px solid currentColor;
+      outline-offset: -1px;
+    }
+  }
+
   [data-expand-button],
   [data-separator-content] {
     display: flex;
@@ -1078,6 +1198,57 @@
 
   [data-expand-down] [data-icon] {
     transform: scaleY(-1);
+  }
+
+  [data-separator-status] {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    [data-separator-loading] [data-unmodified-lines] {
+      color: transparent;
+      background-image: linear-gradient(
+        105deg,
+        var(--diffs-fg-number) 35%,
+        var(--diffs-fg) 50%,
+        var(--diffs-fg-number) 65%
+      );
+      background-clip: text;
+      background-size: 300% 100%;
+      animation: separator-shimmer 0.7s linear -0.5s infinite;
+    }
+  }
+
+  @keyframes separator-shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0 0;
+    }
+  }
+
+  [data-separator-error] [data-separator-content] {
+    color: var(--diffs-editor-error-fg, var(--diffs-deletion-base));
+  }
+
+  /* With line wrapping on, and a very narrow split view, the
+   * separator label can visually bleed into the other column, this
+   * is not good. This keeps the right column elements above.  */
+  [data-overflow='wrap'] [data-additions] {
+    [data-content] [data-expand-index] {
+      z-index: 3;
+    }
+
+    [data-gutter] {
+      z-index: 4;
+    }
   }
 
   [data-separator-content] {
@@ -1328,97 +1499,85 @@
     padding-inline-start: 2ch;
   }
 
+  /* Change indicators. Pseudo-element rules are tried on every element, so
+   * the row attribute comes first and rejects most of them at once. */
   [data-indicators='classic'] {
-    [data-line-type='change-addition'],
-    [data-line-type='change-deletion'] {
-      &[data-no-newline],
-      &[data-line] {
-        &::before {
-          display: inline-block;
-          width: 1ch;
-          height: 1lh;
-          position: absolute;
-          top: 0;
-          left: 0;
-          user-select: none;
-        }
-      }
+    [data-line][data-line-type='change-addition']::before,
+    [data-line][data-line-type='change-deletion']::before,
+    [data-no-newline][data-line-type='change-addition']::before,
+    [data-no-newline][data-line-type='change-deletion']::before {
+      display: inline-block;
+      width: 1ch;
+      height: 1lh;
+      position: absolute;
+      top: 0;
+      left: 0;
+      user-select: none;
     }
 
-    [data-line-type='change-addition'] {
-      &[data-line],
-      &[data-no-newline] {
-        &::before {
-          content: '+';
-          color: var(--diffs-addition-base);
-        }
-      }
+    [data-line][data-line-type='change-addition']::before,
+    [data-no-newline][data-line-type='change-addition']::before {
+      content: '+';
+      color: var(--diffs-addition-base);
     }
 
-    [data-line-type='change-deletion'] {
-      &[data-line],
-      &[data-no-newline] {
-        &::before {
-          content: '-';
-          color: var(--diffs-deletion-base);
-        }
-      }
+    [data-line][data-line-type='change-deletion']::before,
+    [data-no-newline][data-line-type='change-deletion']::before {
+      content: '-';
+      color: var(--diffs-deletion-base);
     }
   }
 
   [data-indicators='bars'] {
-    [data-line-type='change-deletion'],
-    [data-line-type='change-addition'] {
-      &[data-column-number] {
-        &::before {
-          content: '';
-          display: block;
-          width: 4px;
-          height: 100%;
-          position: absolute;
-          top: 0;
-          left: 0;
-          user-select: none;
-          contain: strict;
-        }
-      }
+    [data-column-number][data-line-type='change-deletion']::before,
+    [data-column-number][data-line-type='change-addition']::before {
+      content: '';
+      display: block;
+      width: 4px;
+      height: 100%;
+      position: absolute;
+      top: 0;
+      left: 0;
+      user-select: none;
+      contain: strict;
     }
 
-    [data-line-type='change-deletion'] {
-      &[data-column-number] {
-        &::before {
-          background-image: linear-gradient(
-            0deg,
-            var(--diffs-bg-deletion) 50%,
-            var(--diffs-deletion-base) 50%
-          );
-          background-repeat: repeat;
-          background-size: 2px 2px;
-          background-size: calc(1lh / round(1lh / 2px))
-            calc(1lh / round(1lh / 2px));
-        }
-      }
+    [data-column-number][data-line-type='change-deletion']::before {
+      background-image: linear-gradient(
+        0deg,
+        var(--diffs-bg-deletion) 50%,
+        var(--diffs-deletion-base) 50%
+      );
+      background-repeat: repeat;
+      background-size: 2px 2px;
+      background-size: calc(1lh / round(1lh / 2px)) calc(1lh / round(1lh / 2px));
     }
 
-    [data-line-type='change-addition'] {
-      &[data-column-number] {
-        &::before {
-          background-color: var(--diffs-addition-base);
-        }
-      }
+    [data-column-number][data-line-type='change-addition']::before {
+      background-color: var(--diffs-addition-base);
     }
   }
 
   [data-overflow='wrap'] {
-    [data-line],
-    [data-annotation-content] {
+    [data-line] {
       white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Annotations wrap in every overflow mode (see the base
+     * [data-annotation-content] rule). In wrap mode, also break long words so
+     * they do not overflow the wrapped column. */
+    [data-annotation-content] {
       word-break: break-word;
     }
   }
 
   [data-overflow='scroll'] [data-line] {
     white-space: pre;
+    min-height: 1lh;
+  }
+
+  [data-overflow='scroll'] [data-column-number] {
     min-height: 1lh;
   }
 
@@ -1480,6 +1639,16 @@
     box-decoration-break: clone;
   }
 
+  ::highlight(diffs-search-match) {
+    color: var(--diffs-search-text-color);
+    background-color: var(--diffs-search-match-color);
+  }
+
+  ::highlight(diffs-search-current) {
+    color: var(--diffs-search-current-text-color);
+    background-color: var(--diffs-search-current-color);
+  }
+
   [data-line-type='change-addition'] [data-diff-span] {
     background-color: var(--diffs-bg-addition-emphasis);
   }
@@ -1500,18 +1669,19 @@
   [data-merge-conflict='marker-end'] {
     display: flex;
     align-items: center;
+  }
 
-    &::after {
-      color: var(--diffs-fg-conflict-marker);
-      font-style: normal;
-      font-size: 0.75rem;
-      line-height: 1.25rem;
-      padding-left: 1ch;
-      font-family: var(
-        --diffs-header-font-family,
-        var(--diffs-header-font-fallback)
-      );
-    }
+  [data-merge-conflict='marker-start']::after,
+  [data-merge-conflict='marker-end']::after {
+    color: var(--diffs-fg-conflict-marker);
+    font-style: normal;
+    font-size: 0.75rem;
+    line-height: 1.25rem;
+    padding-left: 1ch;
+    font-family: var(
+      --diffs-header-font-family,
+      var(--diffs-header-font-fallback)
+    );
   }
 
   [data-merge-conflict='marker-start']::after {
@@ -1659,6 +1829,12 @@
     z-index: 2;
     min-width: 0;
     isolation: isolate;
+    /* Annotations contain prose, not code. The text must wrap in every
+     * overflow mode. Slotted annotation content inherits this white-space
+     * value. In scroll mode without this rule, the text inherits
+     * `white-space: pre` from the `pre` element. Then long text does not
+     * wrap. */
+    white-space: normal;
   }
 
   /* Sticky positioning has a composite costs, so we should _only_ pay it if we

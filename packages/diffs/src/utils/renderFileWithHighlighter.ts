@@ -1,21 +1,18 @@
-import { DEFAULT_THEMES } from '../constants';
 import type {
-  CodeToHastOptions,
   DiffsHighlighter,
-  DiffsThemeNames,
   FileContents,
   ForceFilePlainTextOptions,
   RenderFileOptions,
+  SharedRenderState,
   ThemedFileResult,
 } from '../types';
+import { appendItems } from './appendItems';
 import { cleanLastNewline } from './cleanLastNewline';
-import { createTransformerWithState } from './createTransformerWithState';
-import { formatCSSVariablePrefix } from './formatCSSVariablePrefix';
+import { linesFromFileContents } from './computeFileOffsets';
 import { getFiletypeFromFileName } from './getFiletypeFromFileName';
 import { getHighlighterThemeStyles } from './getHighlighterThemeStyles';
-import { getLineNodes } from './getLineNodes';
-import { iterateOverFile } from './iterateOverFile';
-import { splitFileContents } from './splitFileContents';
+import { getTokenOptions } from './getTokenOptions';
+import { renderTokenLines } from './renderTokenLines';
 
 const DEFAULT_PLAIN_TEXT_OPTIONS: ForceFilePlainTextOptions = {
   forcePlainText: false,
@@ -24,13 +21,10 @@ const DEFAULT_PLAIN_TEXT_OPTIONS: ForceFilePlainTextOptions = {
 export function renderFileWithHighlighter(
   file: FileContents,
   highlighter: DiffsHighlighter,
-  {
-    theme = DEFAULT_THEMES,
-    tokenizeMaxLineLength,
-    useTokenTransformer,
-  }: RenderFileOptions,
+  { theme, tokenizeMaxLineLength, useTokenTransformer }: RenderFileOptions,
   {
     forcePlainText,
+    lazyLineAST = false,
     startingLine,
     totalLines,
     lines,
@@ -40,16 +34,15 @@ export function renderFileWithHighlighter(
     startingLine ??= 0;
     totalLines ??= Infinity;
   } else {
-    // If we aren't forcing plain text, then we intentionally do not support
-    // ranges for highlighting as that could break the syntax highlighting, we
-    // we override any values that may have been passed in.  Maybe one day we
-    // warn about this?
+    // Tokenization must include preceding lines to preserve lexical state.
     startingLine = 0;
     totalLines = Infinity;
   }
   const isWindowedHighlight = startingLine > 0 || totalLines < Infinity;
-  const { state, transformers } =
-    createTransformerWithState(useTokenTransformer);
+  const fileLines = isWindowedHighlight
+    ? (lines ?? linesFromFileContents(file.contents))
+    : undefined;
+  const state: SharedRenderState = { lineInfo: [] };
   const lang = forcePlainText
     ? 'text'
     : (file.lang ?? getFiletypeFromFileName(file.name));
@@ -59,66 +52,64 @@ export function renderFileWithHighlighter(
     theme,
     highlighter,
   });
+  // A window with no lines has no rows. The highlighter would give its empty
+  // text one empty line.
+  if (
+    fileLines != null &&
+    Math.min(startingLine + totalLines, fileLines.length) <= startingLine
+  ) {
+    return { code: new Array(startingLine), themeStyles, baseThemeType };
+  }
   state.lineInfo = (shikiLineNumber: number) => ({
     type: 'context',
     lineIndex: shikiLineNumber - 1 + startingLine,
     lineNumber: shikiLineNumber + startingLine,
   });
-  const hastConfig: CodeToHastOptions<DiffsThemeNames> = (() => {
-    if (typeof theme === 'string') {
-      return {
-        lang,
-        theme,
-        transformers,
-        defaultColor: false,
-        cssVariablePrefix: formatCSSVariablePrefix('token'),
-        tokenizeMaxLineLength,
-      };
+  const highlightedLines = renderTokenLines(
+    highlighter.codeToTokens(
+      normalizeHighlightLineEndings(
+        fileLines != null
+          ? extractWindowedFileContent(fileLines, startingLine, totalLines)
+          : file.contents
+      ),
+      getTokenOptions(lang, theme, tokenizeMaxLineLength)
+    ).tokens,
+    {
+      state,
+      useTokenTransformer,
+      lazyLineAST: lazyLineAST && !forcePlainText && !useTokenTransformer,
+      cacheHtmlStyles: highlighter.name === 'highlights',
     }
-    return {
-      lang,
-      themes: theme,
-      transformers,
-      defaultColor: false,
-      cssVariablePrefix: formatCSSVariablePrefix('token'),
-      tokenizeMaxLineLength,
-    };
-  })();
-  const highlightedLines = getLineNodes(
-    highlighter.codeToHast(
-      isWindowedHighlight
-        ? extractWindowedFileContent(
-            lines ?? splitFileContents(file.contents),
-            startingLine,
-            totalLines
-          )
-        : cleanLastNewline(file.contents),
-      hastConfig
-    )
   );
 
   // Create sparse array for windowed rendering
   const code = isWindowedHighlight ? new Array(startingLine) : highlightedLines;
   if (isWindowedHighlight) {
-    code.push(...highlightedLines);
+    appendItems(code, highlightedLines);
   }
 
   return { code, themeStyles, baseThemeType };
 }
 
+// Shiki does not treat a lone carriage return as a line break. Normalize only
+// the text sent to the highlighter so its output stays aligned with the file
+// model while the original document retains its line endings.
+function normalizeHighlightLineEndings(contents: string): string {
+  return contents.replace(/\r(?!\n)/g, '\n');
+}
+
+// The text of the window's lines. A window that stops before the end of the
+// file leaves out its last line break, so the highlighter does not emit a
+// line after the window.
 function extractWindowedFileContent(
-  lines: string[],
+  lines: readonly string[],
   startingLine: number,
   totalLines: number
 ): string {
-  let windowContent: string = '';
-  iterateOverFile({
-    lines,
-    startingLine,
-    totalLines,
-    callback({ content }) {
-      windowContent += content;
-    },
-  });
-  return windowContent;
+  if (lines.length === 0) {
+    return '';
+  }
+  const endLine = Math.min(startingLine + totalLines, lines.length);
+  const contents = lines.slice(startingLine, endLine).join('');
+  return endLine < lines.length ? cleanLastNewline(contents) : contents;
 }

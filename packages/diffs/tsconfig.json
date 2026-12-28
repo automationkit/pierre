@@ -5,6 +5,7 @@
     "src/**/*.tsx",
     "src/**/*.json",
     "test/**/*.ts",
+    "scripts/**/*.ts",
     "tsdown.config.ts"
   ],
   "exclude": ["node_modules", "dist"],
@@ -15,6 +16,7 @@
     "emitDeclarationOnly": true,
     "outDir": "dist",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["bun"],
     "jsx": "react-jsx",
     "target": "esnext",
     "jsxImportSource": "react",

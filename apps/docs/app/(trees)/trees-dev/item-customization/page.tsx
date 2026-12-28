@@ -15,6 +15,14 @@ import {
   ITEM_CUSTOMIZATION_DEMO_WORKLOAD_NAME,
 } from '../_lib/itemCustomizationDemoData';
 import { loadWorkloadDataPayload } from '../_lib/workloadLoader';
+import { pageMetadata } from '@/lib/page-metadata';
+
+export const metadata = pageMetadata({
+  title: 'Item customization demo — Pierre Trees',
+  description:
+    'Customize individual rows in @pierre/trees with icon sets, per-row decorations, context menu trigger modes, and button visibility rules.',
+  path: '/trees-dev/item-customization',
+});
 
 const ITEM_CUSTOMIZATION_VIEWPORT_HEIGHT = 360;
 
@@ -30,9 +38,7 @@ export default async function TreesDevItemCustomizationPage() {
   const defaultDecorationPreset = getItemCustomizationDecorationPreset(
     ITEM_CUSTOMIZATION_DEMO_DEFAULTS.decorationPresetId
   );
-  const preparedInput = workloadData.pathsArePresorted
-    ? createPresortedPreparedInput(workloadData.paths)
-    : undefined;
+  const preparedInput = createPresortedPreparedInput(workloadData.paths);
   const sharedOptions: Omit<
     FileTreePathOptions,
     | 'composition'
@@ -51,6 +57,7 @@ export default async function TreesDevItemCustomizationPage() {
 
   const payload = preloadFileTree({
     ...sharedOptions,
+    paths: undefined,
     composition: {
       contextMenu: {
         buttonVisibility: ITEM_CUSTOMIZATION_DEMO_DEFAULTS.buttonVisibility,
@@ -68,7 +75,6 @@ export default async function TreesDevItemCustomizationPage() {
     <ItemCustomizationDemoClient
       containerHtml={serializeFileTreeSsrPayload(payload, 'dom')}
       fileCountLabel={workloadData.selectedWorkload.fileCountLabel}
-      pathsArePresorted={workloadData.pathsArePresorted}
       sharedOptions={sharedOptions}
     />
   );

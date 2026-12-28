@@ -3,6 +3,15 @@ import { preloadMultiFileDiff } from '@pierre/diffs/ssr';
 
 import type { AnnotationMetadata } from './ssr_types';
 import { SSRPage } from './SSRPage';
+import { pageMetadata } from '@/lib/page-metadata';
+import { DEFAULT_PARSE_DIFF_OPTIONS } from '@/lib/preferredDiffLib';
+
+export const metadata = pageMetadata({
+  title: 'SSR demos — Pierre Diffs',
+  description:
+    'Server-rendered @pierre/diffs examples that paint fully syntax-highlighted before any JavaScript runs, then hydrate without a flash.',
+  path: '/ssr',
+});
 
 const OLD_FILE: FileContents = {
   name: 'main.zig',
@@ -57,6 +66,7 @@ export default async function Ssr() {
     oldFile: OLD_FILE,
     newFile: NEW_FILE,
     options: {
+      parseDiffOptions: DEFAULT_PARSE_DIFF_OPTIONS,
       theme: 'pierre-dark',
       diffStyle: 'split',
       diffIndicators: 'bars',

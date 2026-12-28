@@ -76,7 +76,6 @@ export function DemoDragDropClient({ preloadedData }: DemoDragDropClientProps) {
 
   useEffect(() => {
     activeModel.resetPaths(sampleFileList);
-    setHasDragged(false);
   }, [activeModel]);
 
   return (
@@ -86,12 +85,11 @@ export function DemoDragDropClient({ preloadedData }: DemoDragDropClientProps) {
         title="Drag and drop"
         description={
           <>
-            Move files and folders by dragging them onto other folders,
-            flattened folders, or the root with <code>dragAndDrop: true</code>.
-            Drop targets open automatically when you hover, and dragging is
-            disabled while search is active. Pass a <code>canDrag</code>{' '}
-            callback to prevent specific paths from being dragged. Learn more in
-            the{' '}
+            Set <code>dragAndDrop: true</code> to move files and folders. Drag
+            them onto other folders, flattened folders, or the root. Drop
+            targets open automatically when you hover. The tree disables
+            dragging while search is active. Pass a <code>canDrag</code>{' '}
+            callback to lock specific paths. Learn more in the{' '}
             <Link
               href={`${PRODUCTS.trees.docsPath}#rename-drag-and-trigger-item-actions-move-items-with-drag-and-drop`}
               className="inline-link"
@@ -108,17 +106,23 @@ export function DemoDragDropClient({ preloadedData }: DemoDragDropClientProps) {
             <Button
               variant="outline"
               className="w-full justify-between gap-3 pr-11 pl-3 md:w-auto"
-              onClick={() => setLockPackageJson((previous) => !previous)}
+              onClick={() => {
+                setLockPackageJson((previous) => !previous);
+                setHasDragged(false);
+              }}
             >
               <div className="flex items-center gap-2">
                 <IconLock />
                 Lock package.json
               </div>
             </Button>
+            {/* Visual-only indicator stacked over the Button, which is the
+                interactive control. Keep the Switch out of the tab order and
+                hidden from assistive tech to avoid an unnamed duplicate toggle. */}
             <Switch
               checked={lockPackageJson}
-              onCheckedChange={setLockPackageJson}
-              onClick={(event) => event.stopPropagation()}
+              tabIndex={-1}
+              aria-hidden
               className="pointer-events-none mr-3 place-self-center justify-self-end"
             />
           </div>

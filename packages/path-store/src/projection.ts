@@ -387,7 +387,8 @@ export function getVisibleTreeProjection(
 // subtree counts rather than materializing the whole path-to-index map.
 export function getVisibleIndexByPath(
   state: PathStoreState,
-  path: string
+  path: string,
+  includeFlattened = false
 ): number | null {
   const nodeId = findNodeId(state, path);
   if (nodeId == null || nodeId === state.snapshot.rootId) {
@@ -396,6 +397,7 @@ export function getVisibleIndexByPath(
 
   const node = requireNode(state, nodeId);
   if (
+    !includeFlattened &&
     isDirectoryNode(node) &&
     getFlattenedTerminalDirectoryId(state, nodeId) !== nodeId
   ) {
@@ -1003,9 +1005,7 @@ function materializeVisibleRow(
     isLoading: loadState === 'loading',
     kind: isDirectoryNode(terminalNode) ? 'directory' : 'file',
     loadState:
-      loadState == null || loadState === 'loaded'
-        ? undefined
-        : (loadState as PathStoreDirectoryLoadState),
+      loadState == null || loadState === 'loaded' ? undefined : loadState,
     name,
     path,
   };

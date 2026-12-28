@@ -1,35 +1,23 @@
-import { diffChars, diffWordsWithSpace } from 'diff';
-
-import {
-  DEFAULT_COLLAPSED_CONTEXT_THRESHOLD,
-  DEFAULT_THEMES,
-} from '../constants';
+import { DEFAULT_COLLAPSED_CONTEXT_THRESHOLD } from '../constants';
 import type {
-  CodeToHastOptions,
-  DecorationItem,
   DiffsHighlighter,
-  DiffsThemeNames,
   FileContents,
   FileDiffMetadata,
   ForceDiffPlainTextOptions,
-  LineDiffTypes,
   LineInfo,
   RenderDiffFilesResult,
   RenderDiffOptions,
   SupportedLanguages,
   ThemedDiffResult,
 } from '../types';
+import { appendItems } from './appendItems';
 import { cleanLastNewline } from './cleanLastNewline';
-import { createTransformerWithState } from './createTransformerWithState';
-import { formatCSSVariablePrefix } from './formatCSSVariablePrefix';
+import { DiffRowCursor } from './DiffRowCursor';
 import { getFiletypeFromFileName } from './getFiletypeFromFileName';
 import { getHighlighterThemeStyles } from './getHighlighterThemeStyles';
-import { getLineNodes } from './getLineNodes';
-import { iterateOverDiff } from './iterateOverDiff';
-import {
-  createDiffSpanDecoration,
-  pushOrJoinSpan,
-} from './parseDiffDecorations';
+import { getTokenOptions } from './getTokenOptions';
+import { renderTokenLines } from './renderTokenLines';
+import { setDeferredArrayItem } from './setDeferredArrayItem';
 
 const DEFAULT_PLAIN_TEXT_OPTIONS: ForceDiffPlainTextOptions = {
   forcePlainText: false,
@@ -41,6 +29,7 @@ export function renderDiffWithHighlighter(
   options: RenderDiffOptions,
   {
     forcePlainText,
+    lazyLineAST = false,
     startingLine,
     totalLines,
     expandedHunks,
@@ -51,14 +40,12 @@ export function renderDiffWithHighlighter(
     startingLine ??= 0;
     totalLines ??= Infinity;
   } else {
-    // If we aren't forcing plain text, then we intentionally do not support
-    // ranges for highlighting as that could break the syntax highlighting, we
-    // we override any values that may have been passed in.  Maybe one day we
-    // warn about this?
+    // Tokenization must include preceding lines to preserve lexical state.
     startingLine = 0;
     totalLines = Infinity;
   }
   const isWindowedHighlight = startingLine > 0 || totalLines < Infinity;
+  lazyLineAST &&= !forcePlainText && !options.useTokenTransformer;
   const baseThemeType =
     typeof options.theme === 'string'
       ? highlighter.getTheme(options.theme).type
@@ -68,23 +55,11 @@ export function renderDiffWithHighlighter(
     highlighter,
   });
 
-  // If we have a large file and we are rendering the WHOLE plain diff ast,
-  // then we should remove the lineDiffType to make sure things render quickly.
-  // For highlighted ASTs or windowed highlights, we should just inherit the
-  // setting
-  const lineDiffType =
-    forcePlainText &&
-    !isWindowedHighlight &&
-    (diff.unifiedLineCount > 1000 || diff.splitLineCount > 1000)
-      ? 'none'
-      : options.lineDiffType;
-
   const code: RenderDiffFilesResult = {
     deletionLines: [],
     additionLines: [],
   };
 
-  const { maxLineDiffLength } = options;
   const shouldGroupAll = !forcePlainText && !diff.isPartial;
   const expandedHunksForIteration = forcePlainText ? expandedHunks : undefined;
   const buckets = new Map<number, RenderBucket>();
@@ -119,70 +94,58 @@ export function renderDiffWithHighlighter(
     contentWrapper.push(lineContent);
   }
 
-  iterateOverDiff({
+  const rows = new DiffRowCursor({
     diff,
     diffStyle: 'both',
     startingLine,
     totalLines,
     expandedHunks: isWindowedHighlight ? expandedHunksForIteration : true,
     collapsedContextThreshold,
-    callback: ({ hunkIndex, additionLine, deletionLine, type }) => {
-      const bucket = getBucketForHunk(hunkIndex);
-      const splitLineIndex =
-        additionLine != null
-          ? additionLine.splitLineIndex
-          : deletionLine.splitLineIndex;
-
-      if (type === 'change' && additionLine != null && deletionLine != null) {
-        computeLineDiffDecorations({
-          additionLine: diff.additionLines[additionLine.lineIndex],
-          deletionLine: diff.deletionLines[deletionLine.lineIndex],
-          deletionLineIndex: bucket.deletionContent.length,
-          additionLineIndex: bucket.additionContent.length,
-          deletionDecorations: bucket.deletionDecorations,
-          additionDecorations: bucket.additionDecorations,
-          lineDiffType,
-          maxLineDiffLength,
-        });
-      }
-
-      if (deletionLine != null) {
-        appendContent(
-          diff.deletionLines[deletionLine.lineIndex],
-          deletionLine.lineIndex,
-          bucket.deletionSegments,
-          bucket.deletionContent
-        );
-        bucket.deletionInfo.push({
-          type: type === 'change' ? 'change-deletion' : type,
-          lineNumber: deletionLine.lineNumber,
-          altLineNumber:
-            type === 'change'
-              ? undefined
-              : (additionLine.lineNumber ?? undefined),
-          lineIndex: `${deletionLine.unifiedLineIndex},${splitLineIndex}`,
-        });
-      }
-
-      if (additionLine != null) {
-        appendContent(
-          diff.additionLines[additionLine.lineIndex],
-          additionLine.lineIndex,
-          bucket.additionSegments,
-          bucket.additionContent
-        );
-        bucket.additionInfo.push({
-          type: type === 'change' ? 'change-addition' : type,
-          lineNumber: additionLine.lineNumber,
-          altLineNumber:
-            type === 'change'
-              ? undefined
-              : (deletionLine.lineNumber ?? undefined),
-          lineIndex: `${additionLine.unifiedLineIndex},${splitLineIndex}`,
-        });
-      }
-    },
   });
+  while (rows.next()) {
+    const { hunkIndex, type, splitLineIndex } = rows;
+    const bucket = getBucketForHunk(hunkIndex);
+
+    if (rows.hasDeletion) {
+      const {
+        deletionLineIndex,
+        deletionLineNumber,
+        deletionUnifiedLineIndex,
+      } = rows;
+      appendContent(
+        diff.deletionLines[deletionLineIndex],
+        deletionLineIndex,
+        bucket.deletionSegments,
+        bucket.deletionContent
+      );
+      bucket.deletionInfo.push({
+        type: type === 'change' ? 'change-deletion' : type,
+        lineNumber: deletionLineNumber,
+        altLineNumber: type === 'change' ? undefined : rows.additionLineNumber,
+        lineIndex: `${deletionUnifiedLineIndex},${splitLineIndex}`,
+      });
+    }
+
+    if (rows.hasAddition) {
+      const {
+        additionLineIndex,
+        additionLineNumber,
+        additionUnifiedLineIndex,
+      } = rows;
+      appendContent(
+        diff.additionLines[additionLineIndex],
+        additionLineIndex,
+        bucket.additionSegments,
+        bucket.additionContent
+      );
+      bucket.additionInfo.push({
+        type: type === 'change' ? 'change-addition' : type,
+        lineNumber: additionLineNumber,
+        altLineNumber: type === 'change' ? undefined : rows.deletionLineNumber,
+        lineIndex: `${additionUnifiedLineIndex},${splitLineIndex}`,
+      });
+    }
+  }
 
   for (const bucket of buckets.values()) {
     if (
@@ -203,15 +166,14 @@ export function renderDiffWithHighlighter(
     const { deletionLines, additionLines } = renderTwoFiles({
       deletionFile,
       deletionInfo: bucket.deletionInfo,
-      deletionDecorations: bucket.deletionDecorations,
 
       additionFile,
       additionInfo: bucket.additionInfo,
-      additionDecorations: bucket.additionDecorations,
 
       highlighter,
       options,
       languageOverride: forcePlainText ? 'text' : diff.lang,
+      lazyLineAST,
     });
 
     if (shouldGroupAll) {
@@ -220,124 +182,29 @@ export function renderDiffWithHighlighter(
       continue;
     }
 
-    if (bucket.deletionSegments.length > 0) {
-      for (const seg of bucket.deletionSegments) {
-        for (let i = 0; i < seg.count; i++) {
-          code.deletionLines[seg.targetIndex + i] =
-            deletionLines[seg.originalOffset + i];
+    for (const [target, lines, segments] of [
+      [code.deletionLines, deletionLines, bucket.deletionSegments],
+      [code.additionLines, additionLines, bucket.additionSegments],
+    ] as const) {
+      if (segments.length > 0) {
+        for (const segment of segments) {
+          for (let index = 0; index < segment.count; index++) {
+            target[segment.targetIndex + index] =
+              lines[segment.originalOffset + index];
+          }
         }
-      }
-    } else {
-      code.deletionLines.push(...deletionLines);
-    }
-    if (bucket.additionSegments.length > 0) {
-      for (const seg of bucket.additionSegments) {
-        for (let i = 0; i < seg.count; i++) {
-          code.additionLines[seg.targetIndex + i] =
-            additionLines[seg.originalOffset + i];
+      } else if (lazyLineAST) {
+        const offset = target.length;
+        for (let index = 0; index < lines.length; index++) {
+          setDeferredArrayItem(target, offset + index, () => lines[index]);
         }
+      } else {
+        appendItems(target, lines);
       }
-    } else {
-      code.additionLines.push(...additionLines);
     }
   }
 
   return { code, themeStyles, baseThemeType };
-}
-
-interface ProcessLineDiffProps {
-  deletionLine: string | undefined;
-  additionLine: string | undefined;
-  deletionLineIndex: number;
-  additionLineIndex: number;
-  deletionDecorations: DecorationItem[];
-  additionDecorations: DecorationItem[];
-  lineDiffType: LineDiffTypes;
-  maxLineDiffLength: number;
-}
-
-function computeLineDiffDecorations({
-  deletionLine,
-  additionLine,
-  deletionLineIndex,
-  additionLineIndex,
-  deletionDecorations,
-  additionDecorations,
-  lineDiffType,
-  maxLineDiffLength,
-}: ProcessLineDiffProps) {
-  if (deletionLine == null || additionLine == null || lineDiffType === 'none') {
-    return;
-  }
-  deletionLine = cleanLastNewline(deletionLine);
-  additionLine = cleanLastNewline(additionLine);
-  // If we have really long lines, we probably shouldn't compute diffs on them.
-  if (
-    deletionLine.length > maxLineDiffLength ||
-    additionLine.length > maxLineDiffLength
-  ) {
-    return;
-  }
-  // NOTE(amadeus): Because we visually trim trailing newlines when rendering,
-  // we also gotta make sure the diff parsing doesn't include the newline
-  // character that could be there...
-  const lineDiff =
-    lineDiffType === 'char'
-      ? diffChars(deletionLine, additionLine)
-      : diffWordsWithSpace(deletionLine, additionLine);
-  const deletionSpans: [0 | 1, string][] = [];
-  const additionSpans: [0 | 1, string][] = [];
-  const enableJoin = lineDiffType === 'word-alt';
-  const lastItem = lineDiff.at(-1);
-  for (const item of lineDiff) {
-    const isLastItem = item === lastItem;
-    if (!item.added && !item.removed) {
-      pushOrJoinSpan({
-        item,
-        arr: deletionSpans,
-        enableJoin,
-        isNeutral: true,
-        isLastItem,
-      });
-      pushOrJoinSpan({
-        item,
-        arr: additionSpans,
-        enableJoin,
-        isNeutral: true,
-        isLastItem,
-      });
-    } else if (item.removed) {
-      pushOrJoinSpan({ item, arr: deletionSpans, enableJoin, isLastItem });
-    } else {
-      pushOrJoinSpan({ item, arr: additionSpans, enableJoin, isLastItem });
-    }
-  }
-  let spanIndex = 0;
-  for (const span of deletionSpans) {
-    if (span[0] === 1) {
-      deletionDecorations.push(
-        createDiffSpanDecoration({
-          line: deletionLineIndex,
-          spanStart: spanIndex,
-          spanLength: span[1].length,
-        })
-      );
-    }
-    spanIndex += span[1].length;
-  }
-  spanIndex = 0;
-  for (const span of additionSpans) {
-    if (span[0] === 1) {
-      additionDecorations.push(
-        createDiffSpanDecoration({
-          line: additionLineIndex,
-          spanStart: spanIndex,
-          spanLength: span[1].length,
-        })
-      );
-    }
-    spanIndex += span[1].length;
-  }
 }
 
 interface HighlightSegment {
@@ -360,8 +227,6 @@ interface RenderBucket {
   additionContent: FakeArrayType;
   deletionInfo: (LineInfo | undefined)[];
   additionInfo: (LineInfo | undefined)[];
-  deletionDecorations: DecorationItem[];
-  additionDecorations: DecorationItem[];
   deletionSegments: HighlightSegment[];
   additionSegments: HighlightSegment[];
 }
@@ -386,95 +251,57 @@ function createBucket(): RenderBucket {
     },
     deletionInfo: [],
     additionInfo: [],
-    deletionDecorations: [],
-    additionDecorations: [],
     deletionSegments: [],
     additionSegments: [],
   };
 }
 
 interface RenderTwoFilesProps {
+  lazyLineAST: boolean;
   deletionFile: FileContents;
   additionFile: FileContents;
   deletionInfo: (LineInfo | undefined)[];
   additionInfo: (LineInfo | undefined)[];
-  deletionDecorations: DecorationItem[];
-  additionDecorations: DecorationItem[];
   options: RenderDiffOptions;
   highlighter: DiffsHighlighter;
   languageOverride: SupportedLanguages | undefined;
 }
 
 function renderTwoFiles({
+  lazyLineAST,
   deletionFile,
   additionFile,
   deletionInfo,
   additionInfo,
   highlighter,
-  deletionDecorations,
-  additionDecorations,
   languageOverride,
-  options: { theme: themeOrThemes = DEFAULT_THEMES, ...options },
+  options: { theme, useTokenTransformer, tokenizeMaxLineLength },
 }: RenderTwoFilesProps): RenderDiffFilesResult {
-  const deletionLang =
-    languageOverride ?? getFiletypeFromFileName(deletionFile.name);
-  const additionLang =
-    languageOverride ?? getFiletypeFromFileName(additionFile.name);
-  const { state, transformers } = createTransformerWithState(
-    options.useTokenTransformer
-  );
-  const hastConfig: CodeToHastOptions<DiffsThemeNames> = (() => {
-    return typeof themeOrThemes === 'string'
-      ? {
-          ...options,
-          // language will be overwritten for each highlight
-          lang: 'text',
-          theme: themeOrThemes,
-          transformers,
-          decorations: undefined,
-          defaultColor: false,
-          cssVariablePrefix: formatCSSVariablePrefix('token'),
-        }
-      : {
-          ...options,
-          // language will be overwritten for each highlight
-          lang: 'text',
-          themes: themeOrThemes,
-          transformers,
-          decorations: undefined,
-          defaultColor: false,
-          cssVariablePrefix: formatCSSVariablePrefix('token'),
-        };
-  })();
-
-  const deletionLines = (() => {
-    if (deletionFile.contents === '') {
-      return [];
-    }
-    hastConfig.lang = deletionLang;
-    state.lineInfo = deletionInfo;
-    hastConfig.decorations = deletionDecorations;
-    return getLineNodes(
-      highlighter.codeToHast(
-        cleanLastNewline(deletionFile.contents),
-        hastConfig
-      )
+  const renderFile = (
+    file: FileContents,
+    lineInfo: (LineInfo | undefined)[]
+  ): RenderDiffFilesResult['additionLines'] => {
+    if (file.contents === '') return [];
+    return renderTokenLines(
+      highlighter.codeToTokens(
+        cleanLastNewline(file.contents),
+        getTokenOptions(
+          languageOverride ?? getFiletypeFromFileName(file.name),
+          theme,
+          tokenizeMaxLineLength
+        )
+      ).tokens,
+      {
+        state: { lineInfo },
+        useTokenTransformer,
+        lazyLineAST,
+        cacheHtmlStyles: highlighter.name === 'highlights',
+      }
     );
-  })();
-  const additionLines = (() => {
-    if (additionFile.contents === '') {
-      return [];
-    }
-    hastConfig.lang = additionLang;
-    hastConfig.decorations = additionDecorations;
-    state.lineInfo = additionInfo;
-    return getLineNodes(
-      highlighter.codeToHast(
-        cleanLastNewline(additionFile.contents),
-        hastConfig
-      )
-    );
-  })();
+  };
 
-  return { deletionLines, additionLines };
+  return {
+    deletionLines: renderFile(deletionFile, deletionInfo),
+    additionLines: renderFile(additionFile, additionInfo),
+  };
 }

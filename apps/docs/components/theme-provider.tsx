@@ -1,5 +1,6 @@
 'use client';
 
+import type { ColorMode, ColorScheme } from '@pierre/theming';
 import {
   createContext,
   type ReactNode,
@@ -7,87 +8,79 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useState,
+  useSyncExternalStore,
 } from 'react';
 
-type ResolvedTheme = 'light' | 'dark';
-type Theme = ResolvedTheme | 'system';
+import { themeController } from './themeController';
+import { useIsHydrated } from '@/lib/useIsHydrated';
 
 interface ThemeProviderProps {
   attribute?: 'class' | `data-${string}` | Array<'class' | `data-${string}`>;
   children: ReactNode;
-  defaultTheme?: Theme;
   enableColorScheme?: boolean;
-  enableSystem?: boolean;
-  forcedTheme?: Theme;
-  storageKey?: string;
-  themes?: ResolvedTheme[];
-  value?: Partial<Record<Theme, string>>;
+  value?: Partial<Record<ColorScheme, string>>;
 }
 
+// Mirrors @pierre/theming's vocabulary: `colorMode` is the selected
+// light/dark/system mode, `resolvedColorScheme` is the concrete light/dark it
+// resolves to, and `setColorMode` drives the controller.
 interface ThemeContextValue {
-  forcedTheme?: Theme;
-  resolvedTheme?: ResolvedTheme;
-  setTheme: (theme: Theme) => void;
-  systemTheme?: ResolvedTheme;
-  theme?: Theme;
-  themes: Theme[];
+  colorMode?: ColorMode;
+  colorModes: ColorMode[];
+  resolvedColorScheme?: ColorScheme;
+  setColorMode: (mode: ColorMode) => void;
+  systemColorScheme?: ColorScheme;
 }
 
-const DEFAULT_THEMES: ResolvedTheme[] = ['light', 'dark'];
-const DEFAULT_STORAGE_KEY = 'theme';
-const DEFAULT_ATTRIBUTE = 'data-theme';
-const THEME_QUERY = '(prefers-color-scheme: dark)';
+const COLOR_SCHEMES: ColorScheme[] = ['light', 'dark'];
+const COLOR_MODES: ColorMode[] = ['light', 'dark', 'system'];
+
+// Navbar tint (iOS Safari's <meta name="theme-color">) for each resolved color
+// scheme. These match the global body `--background` (oklch(1)/oklch(0.145))
+// that iOS samples at the top of the page, so the navbar blends with the page
+// instead of contrasting it. Kept in sync with the same literals hardcoded in
+// the layout's pre-paint bootstrap script (which can't import this module).
+const MODE_THEME_COLOR: Record<ColorScheme, string> = {
+  light: '#ffffff',
+  dark: '#0a0a0a',
+};
+
+// Points the document's theme-color meta at `color` (the iOS Safari navbar
+// tint), creating the meta if it isn't there yet. The meta is intentionally
+// not authored in JSX: React 19 hoists head tags and would leave a duplicate
+// next to the one it manages. Creating it imperatively keeps exactly one,
+// owned entirely by this code.
+function setThemeColorMeta(color: string) {
+  let meta = document.querySelector('meta[name="theme-color"]');
+  if (meta == null) {
+    meta = document.createElement('meta');
+    meta.setAttribute('name', 'theme-color');
+    document.head.appendChild(meta);
+  }
+  meta.setAttribute('content', color);
+}
 
 const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
 
-function getSystemTheme(): ResolvedTheme {
-  return window.matchMedia(THEME_QUERY).matches ? 'dark' : 'light';
-}
-
-function resolveTheme(
-  theme: Theme,
-  enableSystem: boolean,
-  systemTheme: ResolvedTheme | undefined
-): ResolvedTheme {
-  if (theme === 'system' && enableSystem) {
-    return systemTheme ?? getSystemTheme();
-  }
-
-  return theme === 'dark' ? 'dark' : 'light';
-}
-
-function getAttributeThemeValues(
-  themes: ResolvedTheme[],
-  value: Partial<Record<Theme, string>> | undefined
-): string[] {
-  return themes.map((theme) => value?.[theme] ?? theme);
-}
-
-// Mirrors the small class/data-attribute contract the docs need, without
-// rendering an inline script from a Client Component.
+// Applies the already-resolved color scheme to <html>: the class/data-attribute
+// contract, the native color-scheme, and the iOS navbar tint. The resolved
+// 'light'/'dark' comes straight from the theme controller, so this no longer
+// re-derives it from a raw mode + system preference.
 function applyTheme({
   attribute,
   enableColorScheme,
-  enableSystem,
-  systemTheme,
-  theme,
-  themes,
+  resolvedColorScheme,
   value,
 }: {
   attribute: ThemeProviderProps['attribute'];
   enableColorScheme: boolean;
-  enableSystem: boolean;
-  systemTheme: ResolvedTheme | undefined;
-  theme: Theme;
-  themes: ResolvedTheme[];
-  value: Partial<Record<Theme, string>> | undefined;
+  resolvedColorScheme: ColorScheme;
+  value: Partial<Record<ColorScheme, string>> | undefined;
 }) {
   const root = document.documentElement;
-  const resolvedTheme = resolveTheme(theme, enableSystem, systemTheme);
-  const resolvedValue = value?.[resolvedTheme] ?? resolvedTheme;
+  const resolvedValue = value?.[resolvedColorScheme] ?? resolvedColorScheme;
   const attributes = Array.isArray(attribute) ? attribute : [attribute];
-  const classValues = getAttributeThemeValues(themes, value);
+  const classValues = COLOR_SCHEMES.map((scheme) => value?.[scheme] ?? scheme);
 
   for (const currentAttribute of attributes) {
     if (currentAttribute === 'class') {
@@ -95,125 +88,69 @@ function applyTheme({
       root.classList.add(resolvedValue);
       continue;
     }
-
     if (currentAttribute != null) {
       root.setAttribute(currentAttribute, resolvedValue);
     }
   }
 
   if (enableColorScheme) {
-    root.style.colorScheme = resolvedTheme;
+    root.style.colorScheme = resolvedColorScheme;
   }
+
+  // Keep the iOS navbar tint in step with the resolved color scheme.
+  setThemeColorMeta(MODE_THEME_COLOR[resolvedColorScheme]);
 }
 
-function isTheme(value: string | null, themes: Theme[]): value is Theme {
-  return value != null && themes.includes(value as Theme);
-}
-
-function readStoredTheme(storageKey: string): string | null {
-  try {
-    return window.localStorage.getItem(storageKey);
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredTheme(storageKey: string, theme: Theme) {
-  try {
-    window.localStorage.setItem(storageKey, theme);
-  } catch {
-    // The in-memory state still updates when storage is unavailable.
-  }
-}
-
+// Thin React binding over the @pierre/theming controller (the single owner of
+// theming state). It subscribes to the controller for mode +
+// resolvedColorScheme, applies the resolved scheme to the DOM, and exposes the
+// useTheme() API the app already depends on. Selection and persistence live in
+// the controller — this component holds no theming state of its own.
 export function ThemeProvider({
-  attribute = DEFAULT_ATTRIBUTE,
+  attribute = 'data-theme',
   children,
-  defaultTheme,
   enableColorScheme = true,
-  enableSystem = true,
-  forcedTheme,
-  storageKey = DEFAULT_STORAGE_KEY,
-  themes = DEFAULT_THEMES,
   value,
 }: ThemeProviderProps) {
-  const defaultResolvedTheme =
-    defaultTheme ?? (enableSystem ? 'system' : 'light');
-  const availableThemes = useMemo(
-    () => (enableSystem ? [...themes, 'system' as const] : themes),
-    [enableSystem, themes]
-  );
-  const [theme, setThemeState] = useState<Theme | undefined>(undefined);
-  const [systemTheme, setSystemTheme] = useState<ResolvedTheme | undefined>(
-    undefined
+  const state = useSyncExternalStore(
+    themeController.subscribe,
+    themeController.getState,
+    themeController.getState
   );
 
-  useEffect(() => {
-    const storedTheme = readStoredTheme(storageKey);
-    setThemeState(
-      isTheme(storedTheme, availableThemes) ? storedTheme : defaultResolvedTheme
-    );
-  }, [availableThemes, defaultResolvedTheme, storageKey]);
+  // The controller reads persisted state synchronously on module load, so on
+  // the client useSyncExternalStore would surface the stored mode on the very
+  // first render — but the server rendered the defaults. Expose the resolved
+  // values to consumers only after mount, so any render output derived from
+  // useTheme() (e.g. diffshub's chrome) matches the SSR markup first, then
+  // flips. The DOM application below still uses the real resolved scheme (the
+  // pre-paint bootstrap script already painted it), so this gate is invisible.
+  const mounted = useIsHydrated();
+
+  const colorMode = mounted ? state.mode : undefined;
+  const resolvedColorScheme = mounted ? state.resolvedColorScheme : undefined;
 
   useEffect(() => {
-    if (!enableSystem) {
-      return;
-    }
-
-    const media = window.matchMedia(THEME_QUERY);
-    const updateSystemTheme = () => {
-      setSystemTheme(media.matches ? 'dark' : 'light');
-    };
-
-    updateSystemTheme();
-    media.addEventListener('change', updateSystemTheme);
-    return () => media.removeEventListener('change', updateSystemTheme);
-  }, [enableSystem]);
-
-  useEffect(() => {
-    const activeTheme = forcedTheme ?? theme ?? defaultResolvedTheme;
-
     applyTheme({
       attribute,
       enableColorScheme,
-      enableSystem,
-      systemTheme,
-      theme: activeTheme,
-      themes,
+      resolvedColorScheme: state.resolvedColorScheme,
       value,
     });
-  }, [
-    attribute,
-    defaultResolvedTheme,
-    enableColorScheme,
-    enableSystem,
-    forcedTheme,
-    systemTheme,
-    theme,
-    themes,
-    value,
-  ]);
+  }, [attribute, enableColorScheme, state.resolvedColorScheme, value]);
 
-  const setTheme = useCallback(
-    (nextTheme: Theme) => {
-      setThemeState(nextTheme);
-      writeStoredTheme(storageKey, nextTheme);
-    },
-    [storageKey]
-  );
+  const setColorMode = useCallback((next: ColorMode) => {
+    themeController.setColorMode(next);
+  }, []);
 
-  const resolvedTheme =
-    theme == null ? undefined : resolveTheme(theme, enableSystem, systemTheme);
   const contextValue = useMemo<ThemeContextValue>(
     () => ({
-      forcedTheme,
-      resolvedTheme,
-      setTheme,
-      systemTheme,
-      theme,
-      themes: availableThemes,
+      colorMode,
+      colorModes: COLOR_MODES,
+      resolvedColorScheme,
+      setColorMode,
     }),
-    [availableThemes, forcedTheme, resolvedTheme, setTheme, systemTheme, theme]
+    [colorMode, resolvedColorScheme, setColorMode]
   );
 
   return (
@@ -226,8 +163,8 @@ export function ThemeProvider({
 export function useTheme(): ThemeContextValue {
   return (
     useContext(ThemeContext) ?? {
-      setTheme: () => {},
-      themes: [],
+      colorModes: [],
+      setColorMode: () => {},
     }
   );
 }

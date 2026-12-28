@@ -2,6 +2,7 @@ import { DEFAULT_THEMES, type FileContents } from '@pierre/diffs';
 import type { PreloadMultiFileDiffOptions } from '@pierre/diffs/ssr';
 
 import { CustomScrollbarCSS } from '@/components/CustomScrollbarCSS';
+import { DEFAULT_PARSE_DIFF_OPTIONS } from '@/lib/preferredDiffLib';
 
 const CUSTOM_HEADER_OLD_FILE: FileContents = {
   name: 'AppConfig.swift',
@@ -49,28 +50,28 @@ struct AppConfig {
         self.enableLogging = true
     }
 
-    func headers(token: String? = nil) -> [String: String] {
-        var headers = [
+    func headers() -> [String: String] {
+        return [
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-API-Version": "2.0"
         ]
-        if let token = token {
-            headers["Authorization"] = "Bearer \\(token)"
-        }
-        return headers
     }
 }
 `,
 };
 
-export const CUSTOM_HEADER_EXAMPLE: PreloadMultiFileDiffOptions<undefined> = {
+export const CUSTOM_HEADER_EXAMPLE: PreloadMultiFileDiffOptions<
+  undefined,
+  undefined
+> = {
   oldFile: CUSTOM_HEADER_OLD_FILE,
   newFile: CUSTOM_HEADER_NEW_FILE,
   options: {
+    parseDiffOptions: DEFAULT_PARSE_DIFF_OPTIONS,
     theme: DEFAULT_THEMES,
     themeType: 'dark',
-    diffStyle: 'split',
+    diffStyle: 'unified',
     disableBackground: false,
     unsafeCSS: CustomScrollbarCSS,
   },

@@ -1,4 +1,5 @@
 import type { ObservedAnnotationNodes, ObservedGridNodes } from '../types';
+import { layoutHeight, observedLayoutSize } from '../utils/cssZoom';
 
 interface CodeColumnUpdate {
   codeInlineSize?: number;
@@ -6,7 +7,19 @@ interface CodeColumnUpdate {
   measuredNumberInlineSize?: number;
 }
 
+interface CodeColumnVariableChanges {
+  codeWidthChanged: boolean;
+  numberWidthChanged: boolean;
+}
+
 type CodeUpdateMap = Map<ObservedGridNodes, CodeColumnUpdate>;
+
+export type ResizeManagerColumnVariableMode = 'apply' | 'measure';
+
+export interface ResizeManagerSetupOptions {
+  disableAnnotations: boolean;
+  columnVariables?: ResizeManagerColumnVariableMode;
+}
 
 interface AnnotationSetup {
   child1: HTMLElement;
@@ -55,8 +68,12 @@ export class ResizeManager {
     ObservedAnnotationNodes | ObservedGridNodes
   >();
 
-  setup(pre: HTMLPreElement, disableAnnotations: boolean): void {
+  setup(
+    pre: HTMLPreElement,
+    { disableAnnotations, columnVariables = 'apply' }: ResizeManagerSetupOptions
+  ): void {
     const annotationUpdates = new Set<AnnotationSetup>();
+    const applyColumnVariables = columnVariables === 'apply';
     let columnCount = 0;
     const observedNodes = new Map(this.observedNodes);
     this.observedNodes.clear();
@@ -109,6 +126,7 @@ export class ResizeManager {
         } else {
           item.numberWidth = 0;
         }
+        syncColumnVariableMode(item, applyColumnVariables);
       } else {
         item = {
           type: 'code',
@@ -116,6 +134,7 @@ export class ResizeManager {
           numberElement,
           codeWidth: 'auto',
           numberWidth: 0,
+          applyColumnVariables,
         };
         this.observedNodes.set(codeElement, item);
         this.observe(codeElement);
@@ -140,7 +159,7 @@ export class ResizeManager {
         }
         const lineAnnotation =
           element.getAttribute('data-line-annotation') ?? '';
-        if (!/^\d+,\d+$/.test(lineAnnotation)) {
+        if (!/^-?\d+,-?\d+$/.test(lineAnnotation)) {
           console.error(
             'DiffFileRenderer.setupResizeObserver: Invalid element or annotation',
             { lineAnnotation, element }
@@ -179,15 +198,38 @@ export class ResizeManager {
         let item = observedNodes.get(child1);
 
         if (item != null) {
+          if (item.type !== 'annotations') {
+            throw new Error(
+              'ResizeManager.setup: an annotation child is observed as a code node'
+            );
+          }
           this.observedNodes.set(child1, item);
           this.observedNodes.set(child2, item);
           observedNodes.delete(child1);
           observedNodes.delete(child2);
+          // A row patched in place keeps its elements, so a height the render
+          // changed is measured now, in this frame, rather than when the
+          // observer reports it a frame later.
+          const child1Height = layoutHeight(child1);
+          const child2Height = layoutHeight(child2);
+          if (
+            child1Height !== item.column1.childHeight ||
+            child2Height !== item.column2.childHeight
+          ) {
+            item.column1.childHeight = child1Height;
+            item.column2.childHeight = child2Height;
+            annotationUpdates.add({
+              child1,
+              child2,
+              item,
+              newHeight: Math.max(child1Height, child2Height),
+            });
+          }
           continue;
         }
 
-        const child1Height = child1.getBoundingClientRect().height;
-        const child2Height = child2.getBoundingClientRect().height;
+        const child1Height = layoutHeight(child1);
+        const child2Height = layoutHeight(child2);
         item = {
           type: 'annotations',
           column1: {
@@ -223,13 +265,22 @@ export class ResizeManager {
       annotationUpdates.clear();
     }
 
-    // Cleanup any old nodes that might still be observed
+    // Cleanup any old nodes that might still be observed. A row whose
+    // annotation content was rewritten keeps its container, which a new item
+    // now owns, so only containers no item uses lose their paired height.
+    const pairedContainers = new Set<HTMLElement>();
+    for (const item of this.observedNodes.values()) {
+      if (item.type === 'annotations') {
+        pairedContainers.add(item.column1.container);
+        pairedContainers.add(item.column2.container);
+      }
+    }
     for (const [element, item] of observedNodes) {
       this.unobserve(element);
       if (item.type === 'code') {
         cleanupStaleCodeItem(item);
       } else {
-        cleanupStaleAnnotationItem(item);
+        cleanupStaleAnnotationItem(item, pairedContainers);
       }
     }
     observedNodes.clear();
@@ -318,11 +369,17 @@ export class ResizeManager {
           continue;
         }
 
-        column.childHeight = borderBoxSize[0].blockSize;
+        column.childHeight = observedLayoutSize(
+          target,
+          borderBoxSize[0].blockSize
+        );
         annotationUpdates.add(item);
       } else if (item.type === 'code') {
         const update = codeUpdates.get(item) ?? {};
-        const inlineSize = contentBoxSize[0].inlineSize;
+        const inlineSize = observedLayoutSize(
+          target,
+          contentBoxSize[0].inlineSize
+        );
         if (target === item.codeElement) {
           update.codeInlineSize = inlineSize;
         } else if (target === item.numberElement) {
@@ -368,32 +425,11 @@ export class ResizeManager {
       item.codeWidth = nextCodeWidth;
       item.numberWidth = nextNumberWidth;
 
-      if (codeWidthChanged) {
-        item.codeElement.style.setProperty(
-          '--diffs-column-width',
-          `${typeof nextCodeWidth === 'number' ? `${nextCodeWidth}px` : 'auto'}`
-        );
-      }
-
-      if (numberWidthChanged) {
-        item.codeElement.style.setProperty(
-          '--diffs-column-number-width',
-          `${nextNumberWidth === 0 ? 'auto' : `${nextNumberWidth}px`}`
-        );
-      }
-
-      if (
-        codeWidthChanged ||
-        (numberWidthChanged && nextCodeWidth !== 'auto')
-      ) {
-        const targetWidth =
-          typeof nextCodeWidth === 'number'
-            ? Math.max(nextCodeWidth - nextNumberWidth, 0)
-            : 0;
-        item.codeElement.style.setProperty(
-          '--diffs-column-content-width',
-          `${targetWidth > 0 ? `${targetWidth}px` : 'auto'}`
-        );
+      if (item.applyColumnVariables) {
+        applyCodeColumnVariables(item, {
+          codeWidthChanged,
+          numberWidthChanged,
+        });
       }
     }
   };
@@ -422,23 +458,73 @@ function resolveNumberWidth(inlineSize: number): number {
   return Math.max(Math.ceil(inlineSize), 0);
 }
 
-function cleanupStaleCodeItem(item: ObservedGridNodes): void {
-  if (item.codeElement.isConnected) {
-    item.codeElement.style.removeProperty('--diffs-column-content-width');
-    item.codeElement.style.removeProperty('--diffs-column-number-width');
-    item.codeElement.style.removeProperty('--diffs-column-width');
+function syncColumnVariableMode(
+  item: ObservedGridNodes,
+  applyColumnVariables: boolean
+): void {
+  if (item.applyColumnVariables === applyColumnVariables) {
+    return;
+  }
+
+  item.applyColumnVariables = applyColumnVariables;
+  if (applyColumnVariables) {
+    applyCodeColumnVariables(item, {
+      codeWidthChanged: true,
+      numberWidthChanged: true,
+    });
+  } else {
+    removeCodeColumnVariables(item);
   }
 }
 
-function cleanupStaleAnnotationItem(item: ObservedAnnotationNodes): void {
-  if (item.column1.container.isConnected) {
-    item.column1.container.style.removeProperty(
-      '--diffs-annotation-min-height'
+function applyCodeColumnVariables(
+  item: ObservedGridNodes,
+  { codeWidthChanged, numberWidthChanged }: CodeColumnVariableChanges
+): void {
+  const { codeElement, codeWidth, numberWidth } = item;
+  if (codeWidthChanged) {
+    codeElement.style.setProperty(
+      '--diffs-column-width',
+      `${typeof codeWidth === 'number' ? `${codeWidth}px` : 'auto'}`
     );
   }
-  if (item.column2.container.isConnected) {
-    item.column2.container.style.removeProperty(
-      '--diffs-annotation-min-height'
+
+  if (numberWidthChanged) {
+    codeElement.style.setProperty(
+      '--diffs-column-number-width',
+      `${numberWidth === 0 ? 'auto' : `${numberWidth}px`}`
     );
+  }
+
+  if (codeWidthChanged || (numberWidthChanged && codeWidth !== 'auto')) {
+    const targetWidth =
+      typeof codeWidth === 'number' ? Math.max(codeWidth - numberWidth, 0) : 0;
+    codeElement.style.setProperty(
+      '--diffs-column-content-width',
+      `${targetWidth > 0 ? `${targetWidth}px` : 'auto'}`
+    );
+  }
+}
+
+function removeCodeColumnVariables(item: ObservedGridNodes): void {
+  item.codeElement.style.removeProperty('--diffs-column-content-width');
+  item.codeElement.style.removeProperty('--diffs-column-number-width');
+  item.codeElement.style.removeProperty('--diffs-column-width');
+}
+
+function cleanupStaleCodeItem(item: ObservedGridNodes): void {
+  if (item.codeElement.isConnected) {
+    removeCodeColumnVariables(item);
+  }
+}
+
+function cleanupStaleAnnotationItem(
+  item: ObservedAnnotationNodes,
+  pairedContainers: ReadonlySet<HTMLElement>
+): void {
+  for (const { container } of [item.column1, item.column2]) {
+    if (container.isConnected && !pairedContainers.has(container)) {
+      container.style.removeProperty('--diffs-annotation-min-height');
+    }
   }
 }

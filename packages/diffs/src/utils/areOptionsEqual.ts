@@ -1,39 +1,57 @@
-import type { CreatePatchOptionsNonabortable } from 'diff';
-
-import type { CodeViewOptions } from '../components/CodeView';
+import type {
+  CodeViewOptions,
+  CodeViewSearchOptions,
+} from '../components/CodeView';
 import type { FileDiffOptions } from '../components/FileDiff';
 import { DEFAULT_THEMES } from '../constants';
 import type { FileOptions } from '../react';
+import type { ParseDiffOptions } from '../types';
 import { areObjectsEqual } from './areObjectsEqual';
 import { areThemesEqual } from './areThemesEqual';
 
-type AnyOptions<L> =
-  | CodeViewOptions<L>
-  | FileOptions<L>
-  | FileDiffOptions<L>
+type AnyOptions<L, C> =
+  | CodeViewOptions<L, C>
+  | FileOptions<L, C>
+  | FileDiffOptions<L, C>
   | undefined;
 
-export function areOptionsEqual<LAnnotation>(
-  optionsA: AnyOptions<LAnnotation>,
-  optionsB: AnyOptions<LAnnotation>
+export function areOptionsEqual<LAnnotation, Caret>(
+  optionsA: AnyOptions<LAnnotation, Caret>,
+  optionsB: AnyOptions<LAnnotation, Caret>
 ): boolean {
-  const themeA = optionsA?.theme ?? DEFAULT_THEMES;
-  const themeB = optionsB?.theme ?? DEFAULT_THEMES;
-  const diffOptsA = getParseDiffOptions(optionsA);
-  const diffOptsB = getParseDiffOptions(optionsB);
+  const searchOptionsA = getSearchOptions(optionsA);
+  const searchOptionsB = getSearchOptions(optionsB);
   return (
-    areThemesEqual(themeA, themeB) &&
+    areThemesEqual(
+      optionsA?.theme ?? DEFAULT_THEMES,
+      optionsB?.theme ?? DEFAULT_THEMES
+    ) &&
     areObjectsEqual(optionsA, optionsB, [
       'theme',
       'parseDiffOptions' as keyof typeof optionsA,
+      'searchOptions' as keyof typeof optionsA,
     ]) &&
-    areObjectsEqual(diffOptsA, diffOptsB)
+    areObjectsEqual(
+      getParseDiffOptions(optionsA),
+      getParseDiffOptions(optionsB)
+    ) &&
+    areObjectsEqual(searchOptionsA, searchOptionsB, ['defaults']) &&
+    areObjectsEqual(searchOptionsA?.defaults, searchOptionsB?.defaults)
   );
 }
 
-function getParseDiffOptions<L>(
-  options: AnyOptions<L>
-): CreatePatchOptionsNonabortable | undefined {
+function getSearchOptions<L, C>(
+  options: AnyOptions<L, C>
+): CodeViewSearchOptions | undefined {
+  if (options != null && 'searchOptions' in options) {
+    return options.searchOptions;
+  }
+  return undefined;
+}
+
+function getParseDiffOptions<L, C>(
+  options: AnyOptions<L, C>
+): ParseDiffOptions | undefined {
   if (options != null && 'parseDiffOptions' in options) {
     return options.parseDiffOptions;
   }

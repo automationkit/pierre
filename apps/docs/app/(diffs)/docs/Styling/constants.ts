@@ -8,7 +8,7 @@ const options = {
   unsafeCSS: CustomScrollbarCSS,
 } as const;
 
-export const STYLING_CODE_GLOBAL: PreloadFileOptions<undefined> = {
+export const STYLING_CODE_GLOBAL: PreloadFileOptions<undefined, undefined> = {
   file: {
     name: 'global.css',
     contents: `:root {
@@ -46,6 +46,25 @@ export const STYLING_CODE_GLOBAL: PreloadFileOptions<undefined> = {
   --diffs-bg-selection-override: rgba(147, 197, 253, 0.28);
   --diffs-bg-selection-number-override: rgba(96, 165, 250, 0.55);
 
+  /* Edit cursor background color */
+  --diffs-bg-caret-override: rgba(128, 128, 128, 0.55);
+
+  /* For ordinary matches and the current match, Diffs uses the theme's
+   * VS Code find colors if it defines both foreground and background for
+   * that state. Otherwise, Diffs uses the built-in pair for that state.
+   * These variables override either pair. */
+  /* --diffs-fg-search-match-override used to set the text color for every
+   * match. To keep that behavior, reuse it for the current match below. */
+  --diffs-fg-search-match-override: #000;
+  --diffs-fg-search-match-current-override: var(--diffs-fg-search-match-override);
+  --diffs-bg-search-match-override: #eab308;
+  --diffs-bg-search-match-current-override: #3b82f6;
+
+  /* Where the find/replace panel sits inside the scroll container, measured
+   * from the top and right edges. */
+  --diffs-search-panel-inset-top: 16px;
+  --diffs-search-panel-inset-right: 16px;
+
   /* Some basic variables for tweaking the layouts of some of the built in
    * components */
   --diffs-gap-inline: 8px;
@@ -55,7 +74,7 @@ export const STYLING_CODE_GLOBAL: PreloadFileOptions<undefined> = {
   options,
 };
 
-export const STYLING_CODE_INLINE: PreloadFileOptions<undefined> = {
+export const STYLING_CODE_INLINE: PreloadFileOptions<undefined, undefined> = {
   file: {
     name: 'inline.tsx',
     contents: `<FileDiff
@@ -69,7 +88,7 @@ export const STYLING_CODE_INLINE: PreloadFileOptions<undefined> = {
   options,
 };
 
-export const STYLING_CODE_UNSAFE: PreloadFileOptions<undefined> = {
+export const STYLING_CODE_UNSAFE: PreloadFileOptions<undefined, undefined> = {
   file: {
     name: 'unsafe-css.tsx',
     contents: `<FileDiff

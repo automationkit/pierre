@@ -5,6 +5,7 @@ import type {
   ContextContent,
   FileDiffMetadata,
 } from '../src/types';
+import { composeCacheKey } from '../src/utils/composeCacheKey';
 import { diffAcceptRejectHunk } from '../src/utils/diffAcceptRejectHunk';
 import { parseDiffFromFile } from '../src/utils/parseDiffFromFile';
 import { parseMergeConflictDiffFromFile } from '../src/utils/parseMergeConflictDiffFromFile';
@@ -286,6 +287,50 @@ function assertResolvedHunkMatchesExpected(
 }
 
 describe('diffAcceptRejectHunk', () => {
+  test('accepts a context-zero deletion without losing trailing context', () => {
+    const oldLines = Array.from(
+      { length: 7 },
+      (_, index) => `line ${index + 1}\n`
+    );
+    const newLines = oldLines.toSpliced(4, 1);
+    const diff = parseDiffFromFile(
+      { name: 'deletion.ts', contents: oldLines.join('') },
+      { name: 'deletion.ts', contents: newLines.join('') },
+      { context: 0 }
+    );
+
+    const result = diffAcceptRejectHunk(diff, 0, 'accept');
+
+    expect(result.deletionLines).toEqual(newLines);
+    expect(result.additionLines).toEqual(newLines);
+    expect(verifyFileDiffHunkValues(result)).toEqual({
+      valid: true,
+      errors: [],
+    });
+  });
+
+  test('rejects a context-zero deletion without duplicating trailing context', () => {
+    const oldLines = Array.from(
+      { length: 7 },
+      (_, index) => `line ${index + 1}\n`
+    );
+    const newLines = oldLines.toSpliced(4, 1);
+    const diff = parseDiffFromFile(
+      { name: 'deletion.ts', contents: oldLines.join('') },
+      { name: 'deletion.ts', contents: newLines.join('') },
+      { context: 0 }
+    );
+
+    const result = diffAcceptRejectHunk(diff, 0, 'reject');
+
+    expect(result.deletionLines).toEqual(oldLines);
+    expect(result.additionLines).toEqual(oldLines);
+    expect(verifyFileDiffHunkValues(result)).toEqual({
+      valid: true,
+      errors: [],
+    });
+  });
+
   test('accept keeps later hunk indices accurate after resolving a pure-addition hunk', () => {
     const diff = createFixture();
     const resolvedSnapshot = snapshotHunk(diff, 0);
@@ -431,7 +476,9 @@ describe('diffAcceptRejectHunk', () => {
 
     const result = diffAcceptRejectHunk(diff, 0, 'both');
 
-    expect(result.cacheKey).toBe('old-key:new-key:b-0:0-0');
+    expect(result.cacheKey).toBe(
+      `${composeCacheKey('diff', 'old-key', 'new-key')}:b-0:0-0`
+    );
   });
 
   test('accept resolves a partial patch without materializing omitted context', () => {
@@ -516,7 +563,9 @@ describe('diffAcceptRejectHunk', () => {
       changeIndex: 1,
     });
 
-    expect(result.cacheKey).toBe('old-key:new-key:a-2:1-1');
+    expect(result.cacheKey).toBe(
+      `${composeCacheKey('diff', 'old-key', 'new-key')}:a-2:1-1`
+    );
   });
 
   test('both should inherit noEOFCR from additions', () => {

@@ -24,6 +24,11 @@ CodeView to avoid handling scaling yourself.
 - `scrollTo` APIs for items, line targets, and raw scroll positions.
 - Unified selection API, support for custom annotations, custom headers, and
   gutter utilities across the entire viewer.
+- Optional per-item [edit mode](#edit-mode-enable-editing-codeview) for files
+  and diffs.
+- Optional non-virtualized [header and footer regions](#codeview-header-footer)
+  rendered inside the scroll container — ideal for PR summary cards and approval
+  bars.
 
 ### Core Model
 
@@ -32,8 +37,8 @@ regardless of scale, so its data model does not depend on traditional
 immutability or deep equality checks, which can quickly become expensive.
 
 - Every item needs a stable unique `id`. That id is how `scrollTo`, line
-  selection, `getItem`, `updateItem`, and reconciliation find the correct
-  records.
+  selection, `getItem`, `removeItem`, `updateItem`, and reconciliation find the
+  correct records.
 - Items are either `{ type: 'file', file }` or `{ type: 'diff', fileDiff }`.
 - If you keep the same item id but change its content or annotations, you must
   increment the `version` so `CodeView` can make an efficient targeted updates
@@ -45,9 +50,207 @@ immutability or deep equality checks, which can quickly become expensive.
   shown. You'll have to wire up your own custom header or utilities if you want
   to control it interactively. Remember to update `version` when this value
   changes.
+- The `edit` property enables [edit mode](#edit-mode-enable-editing-codeview)
+  for an item when React `CodeView` has an `EditProvider`, or vanilla `CodeView`
+  has a `createEditor` option. Update `version` when toggling it.
 - CodeView-level options such as `layout`, `itemMetrics`, `stickyHeaders`,
   `pointerEventsOnScroll`, and `smoothScrollSettings` allow you to configure the
   scroll view. All other options are shared between all files and diffs.
+- `parseDiffOptions` accepts `ParseDiffOptions` for recomputing edited diffs,
+  including diff settings and the `disableLineMatching` escape hatch (default:
+  `false`). It does not rewrite the `fileDiff` supplied on an item.
+- `loadDiffFiles` is one of those shared diff options. It is required whenever a
+  partial diff item needs its full contents: editing, `expandUnchanged`,
+  `expandHunk`, or replacing an editing item with another partial diff. Without
+  it those paths throw. Hydration updates the existing `fileDiff` object in
+  place, so keep its identity stable when the hydrated metadata should persist
+  across later renders.
+
+### Editing
+
+React `CodeView` gets its editor factory from the nearest `EditProvider`; unlike
+vanilla `CodeView`, it does not accept `createEditor` directly or inside
+`options`. Keep the provider mounted, set `edit: true` on the items that should
+be editable, and pass creation-time item-editor behavior through
+`editorOptions`. `onItemEditChange(event, item)` reports each live change with
+the owning item and its attached editor.
+`onItemEditComplete(event, item, nextItem)` is the accept/reject boundary when a
+session ends. Return `'accept'` to install `nextItem`; a controlled component
+must also mirror it into its own state. Return `'reject'` to restore the latest
+external item. A missing handler will automatically reject.
+
+A partial diff item in edit mode starts loading its full files when it renders
+(in view, not collapsed). If it scrolls out during the load, CodeView keeps the
+result and primes its highlighting without rendering the item. The editor
+attaches once a load completes while the item is rendered. Until then
+`getEditor(itemId)` returns `undefined`, and `onAttach` runs after the editor's
+first render sync. A partial edit item without `loadDiffFiles` throws from
+`render()` once it renders.
+
+Collapsing or scrolling an item out of view suspends its session rather than
+completing it. Disabling editing, removing an item, `reset()`, `cleanUp()`, and
+viewer unmount end sessions. Removal and teardown callbacks can capture the
+result.
+
+Each edited item receives an independent editor whose document, history,
+selections, and horizontal code scroll survive virtualization. Per-item editors
+never own or restore CodeView's shared vertical position. Changes to the
+provider factory or `editorOptions` do not disturb active sessions; their latest
+values apply the next time an item enters edit mode.
+
+Use `getEditStateKey(item)` to retain a resumable session after editing ends.
+Said another way, next time you edit the file in the same session, undo history,
+selection state and caret position will be preserved.
+
+React passes the resolved key through its `EditProvider`; vanilla `CodeView`
+passes it to `createEditor` as the third argument. The resolver runs only when
+the item editor is created, so changing it does not re-key an active editor.
+CodeView will not derive this key for you.
+
+Edit state retention is bounded and in memory only. Accepting or rejecting an
+item does not clear its keyed state. See
+[Retain edit state in memory](#edit-mode-retain-edit-state-in-memory) for
+`EditStateManager`, clearing, and durable persistence guidance.
+
+For vanilla `CodeView`, keep using `CodeViewOptions.createEditor`. It exposes
+the same item-aware callbacks, and CodeView owns each returned editor's
+lifecycle.
+
+#### Autofocus on Attach
+
+Autofocus is opt-in per edit session. In React, pass a stable `editorOptions`
+object whose `onAttach` callback targets the first editable row with a visible
+top edge:
+
+```tsx
+const editorOptions: EditorOptions<
+  'file' | 'file-diff',
+  ThreadMetadata,
+  undefined
+> = {
+  onAttach(editor) {
+    editor.focus({ lineNumber: 'first-visible', preventScroll: true });
+  },
+};
+
+<CodeView items={items} editorOptions={editorOptions} />;
+```
+
+For vanilla `CodeView`, add the callback while constructing each item editor:
+
+```ts
+const viewer = new CodeView({
+  getEditStateKey(item) {
+    return `review:${item.id}`;
+  },
+  createEditor(editorType, options, editStateKey) {
+    return new Editor(
+      editorType,
+      {
+        ...options,
+        onAttach(editor) {
+          // This would force an initial line focus when edit is enabled on
+          editor.focus({ lineNumber: 'first-visible', preventScroll: true });
+        },
+      },
+      editStateKey
+    );
+  },
+});
+```
+
+`preventScroll: true` preserves the viewer's scroll position. `CodeView` keeps
+the editor alive while an item is recycled, so the callback does not steal focus
+again when that item re-enters the virtualized window. If several items start an
+autofocusing edit session together, the last callback to run owns focus. See
+[Control the editor](#edit-mode-control-the-editor) for explicit line targets,
+viewport fallback, offsets, and selection-state behavior.
+
+### Search
+
+Cmd/Ctrl+F opens Find in `CodeView`, Escape closes it, and Cmd/Ctrl+G and
+Shift+Cmd/Ctrl+G step through matches. Find can search the whole view, including
+collapsed items and collapsed diff context. Navigating to a hidden match expands
+it. Opening Find from an editor limits the search to that item and enables
+replacement.
+
+Find can start with the selected text or the word under the caret. Pass `query`
+to `openSearch` to set the initial text explicitly.
+
+Configure the panel through `searchOptions`:
+
+- `disableShortcuts` stops the viewer from binding the open shortcut, for apps
+  that bind it on `window` instead. Escape and find-again stay bound while a
+  panel is open.
+- `scrollBehavior` picks `'instant'` (the default), `'smooth'`, or
+  `'smooth-auto'` for the scroll that brings a match into view. A reduced-motion
+  preference always scrolls instantly.
+- `defaults` presets the case, whole-word, and regex toggles for a fresh panel.
+  An open panel keeps whatever the user toggled.
+
+To render your own controls, pass `renderSearchPanel` directly to `<CodeView>`
+in React or set `searchOptions.renderSearchPanel` in vanilla JS. See the
+[custom search panel example](#edit-mode-extend-the-editing-ui-search-panel).
+
+To put a window-level Find bar in a React portal, attach `search.panelRef` to
+the element wrapping **all** its controls inside the portal. CodeView keeps
+search scoped to the editor as focus moves between the inputs and buttons, and
+uses the bar's bounds when scrolling to a match. Pass `inputRef` through to the
+Find input as in the shared example.
+
+```tsx
+import { createPortal } from 'react-dom';
+
+<CodeView
+  items={items}
+  renderSearchPanel={(search, inputRef) =>
+    createPortal(
+      <div
+        ref={search.panelRef}
+        style={{ position: 'fixed', top: 16, right: 16 }}
+      >
+        <SearchPopup search={search} inputRef={inputRef} />
+      </div>,
+      document.body
+    )
+  }
+/>;
+```
+
+`onSearchStateChange` reports the current search state after each change and
+`undefined` when the panel closes. While `searching` is true, `matchCount` can
+grow and users can navigate the matches found so far. Keep replacement disabled
+until the search finishes.
+
+Clicking a highlighted match makes it the current match. Clearing the query or
+closing find undoes any automatic jumps since you last scrolled, chose a match,
+or made a replacement.
+
+If the hidden part of a long line contains matches, find counts them as one
+match and highlights the expand button. Expanding the line finds the rest.
+
+`onItemCollapsedChange(item, nextItem)` runs after `CodeView` changes an item's
+`collapsed` itself, which find does when it opens a collapsed item to show a
+match. `CodeView` has already applied `nextItem`, with the new `collapsed` and a
+bumped `version`. If you keep your own items, record the change there, or your
+next list collapses the item again. It does not run for changes you make
+yourself.
+
+Drive the panel with `openSearch`, `closeSearch`, `isSearchOpen`, and
+`navigateSearch`. In React they live on the ref. `openSearch` takes a requested
+`mode`, a `scope` of `'focused'` (the default), `'all'`, or `{ itemId }`, and a
+`query`. An item id scopes to that item while it is an expanded edit-mode item
+and otherwise searches every item. `resolveSearchShortcut` from
+`@pierre/diffs/edit` identifies the find, replace, and find-again shortcuts so a
+window-level binding handles platforms the same way the viewer does:
+
+<CodeViewExampleTabs
+  reactExample={codeViewSearchReactExample}
+  vanillaExample={codeViewSearchVanillaExample}
+/>
+
+Match colors and the panel's distance from the top and right edges are CSS
+variables; see [Styling](#styling).
 
 ### Padding &amp; Gap
 
@@ -56,6 +259,40 @@ For controlling layout inside and between items in `CodeView`, you can use the
 and adjust the layout. You should not apply these values with CSS yourself.
 
 <DocsCodeExample {...codeViewLayoutOptionsExample} />
+
+### Header &amp; Footer
+
+Use the `renderCodeViewHeader` and `renderCodeViewFooter` options to render your
+own element at the start and end of the scroll content; before the first item
+and after the last one.
+
+- Headers and footers are not virtualized. Unlike items, they are always in the
+  DOM while the viewer is mounted.
+- They are rendered inside the scroll container, as part of the scrollable
+  content. `CodeView` doesn't apply any positioning of its own, and they don't
+  affect `stickyHeaders` behavior for item headers.
+- You never declare a height. `CodeView` measures the element on mount and
+  tracks later size changes with a `ResizeObserver`, so async content, font
+  loads, and late-arriving React portals stay coherent, and scroll position is
+  re-anchored when a header's height changes.
+- Both render even when the item list is empty, which makes them useful for
+  loading or empty states in review UIs.
+- In React, return plain JSX from the `renderCodeViewHeader` /
+  `renderCodeViewFooter` props. The node is portaled into a host element the
+  viewer manages, so state-driven updates just work. Memoize the callbacks with
+  `useCallback` (listing any state they read as deps) so the header and footer
+  don't re-render on every parent render (don't trust React Compiler).
+- In Vanilla JS, return the same element across calls and mutate it in place to
+  update; returning `undefined` empties the host. The callback's presence
+  controls whether the host element exists at all.
+- The host elements carry `data-diffs-code-view-header` and
+  `data-diffs-code-view-footer` attributes for styling, and are exposed via
+  `getHeaderElement()` / `getFooterElement()` on the instance.
+
+<CodeViewExampleTabs
+  reactExample={codeViewHeaderFooterReactExample}
+  vanillaExample={codeViewHeaderFooterVanillaExample}
+/>
 
 ### File &amp; Diff Size Estimation
 
@@ -82,14 +319,36 @@ do not switch between them without remounting with a new `key`.
 | Mode       | Use                                                | Item prop               | Item updates                                                                                      |
 | ---------- | -------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------- |
 | Controlled | React state owns the complete item list            | `items`                 | Publish a new `items` array. Append-only changes are optimized; other changes reconcile the list. |
-| Imperative | The viewer instance owns the item list after mount | optional `initialItems` | Use the ref APIs: `addItems`, `getItem`, and `updateItem`.                                        |
+| Imperative | The viewer instance owns the item list after mount | optional `initialItems` | Use the ref APIs: `addItems`, `getItem`, `removeItem`, and `updateItem`.                          |
 
 Use controlled mode when item data already lives naturally in React state and
 the list is small enough that mutating arrays or items is cheap. Use imperative
-mode for very large or streaming surfaces where routing every item update
-through React would be expensive. In imperative mode, omit `items`, optionally
-seed the viewer with `initialItems`, and use the `CodeViewHandle` to add new
-items or update existing ones.
+mode for very large or streaming lists where routing every item update through
+React would be expensive. In imperative mode, omit `items`, optionally seed the
+viewer with `initialItems`, and use the `CodeViewHandle` to add new items,
+remove items, or update existing ones.
+
+### Editing Item Annotations
+
+While an item is editing, edit mode owns its annotation positions and re-renders
+the annotation rows as the document changes — you should not sync them back
+through `onItemEditChange`. `event.lineAnnotations` on that callback reports the
+current collection if you want to observe it. A genuinely new `item.annotations`
+collection, published with a `version` bump, replaces the editor's internal
+remaps and treats its coordinates as positions in the current document. Defer
+external annotation updates unless you have recomputed their positions against
+that document.
+
+The callback annotation type is `LineAnnotation[] | DiffLineAnnotation[]`: file
+items emit the side-less shape and diff items emit annotations with a `side`.
+Use `isFileAnnotationCollection` or `isDiffAnnotationCollection` to narrow it
+before reading shape-specific fields.
+
+On completion, the `nextItem` `CodeView` builds already carries the final
+annotation collection (`event.lineAnnotations`) alongside the accepted
+`file`/`fileDiff` — returning `'accept'` installs both. See
+[Line annotations](#edit-mode-extend-the-editing-ui-line-annotations) for
+remapping rules, stable metadata IDs, and annotation-content lifetime guidance.
 
 ### Usage Notes
 
@@ -97,20 +356,38 @@ items or update existing ones.
 - In React, pass `initialItems` instead of `items` for imperative item
   ownership. `initialItems` seeds the viewer once; later item changes should go
   through the ref.
-- In React, `addItems` and `updateItem` require imperative item ownership and
-  throw if the viewer is controlled with `items`.
+- In React, `addItems`, `removeItem`, and `updateItem` require imperative item
+  ownership and throw if the viewer is controlled with `items`.
 - In React, use `selectedLines` and `onSelectedLinesChange` when selection needs
   to live in component state.
 - In React, use the ref for `scrollTo`, `setSelectedLines`, `getSelectedLines`,
-  `clearSelectedLines`, `getItem`, `updateItem`, `addItems`, and `getInstance`.
-- `renderCustomHeader`, `renderHeaderPrefix`, `renderHeaderMetadata`,
-  `renderAnnotation`, and `renderGutterUtility` receive the whole
+  `clearSelectedLines`, `getItem`, `updateItem`, `addItems`, `removeItem`,
+  `openSearch`, `closeSearch`, `isSearchOpen`, `navigateSearch`, and
+  `getInstance`.
+- `renderCustomHeader`, `renderHeaderPrefix`, `renderHeaderFilenameSuffix`,
+  `renderHeaderMetadata`, and `renderGutterUtility` receive the whole
   `CodeViewItem`, which makes it easy to branch on `item.type`.
+- `renderAnnotation(annotation, fileOrDiff, item)` receives the displayed
+  `FileContents` or `FileDiffMetadata` second and the original input item third.
+  Item metadata such as `id` and `version` is available on the third argument.
+  While a replacement is being highlighted, `item` contains the replacement
+  while `fileOrDiff` is still the previous content. In Vanilla JS, the third
+  argument is the item context:
+  `renderAnnotation(annotation, fileOrDiff, context)`, with the input item at
+  `context.item`. Standalone `File` and `FileDiff` use the same first two
+  arguments. During editing, React keeps the supplied file/diff and annotations;
+  the editor moves the existing annotation rows without rerendering their React
+  content. Edit changes are available through `onItemEditChange`.
+- The React callback's argument types require a file item with a file, or a diff
+  item with a diff and a diff annotation. Checking `item.type` narrows `item`
+  only; check `'additionLines' in fileOrDiff` to narrow the displayed content
+  separately.
 - In Vanilla JS, `CodeView` owns a scrollable root that you set up once and
   update over time.
 - In Vanilla JS, call `setup(root)` once with the scrollable container.
 - In Vanilla JS, use `setItems`, `addItem`, or `addItems` to populate the
-  viewer, and `getItem` / `updateItem` for item-level imperative changes.
+  viewer, and `getItem`, `removeItem`, or `updateItem` for item-level imperative
+  changes.
 - Shared callbacks receive the normal file/diff payload plus a `context`
   argument containing the current viewer item and instance.
 - `onPostRender` receives `(node, instance, phase, context)`. Its `unmount`
@@ -137,7 +414,7 @@ heights after initial paint.
 
 If your scrollable region is only code, `CodeView` should usually be your
 starting point. It is heavily optimized for that case: it owns the whole code
-surface, only renders what is visible, and is generally more performant and less
+region, only renders what is visible, and is generally more performant and less
 prone to blanking than the lower-level virtualization APIs.
 
 Drop down to [Virtualization](#virtualization) when you need a more flexible,

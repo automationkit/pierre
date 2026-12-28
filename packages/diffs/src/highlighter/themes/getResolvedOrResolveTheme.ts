@@ -1,9 +1,11 @@
-import type { DiffsThemeNames, ThemeRegistrationResolved } from '../../types';
-import { ResolvedThemes } from './constants';
-import { resolveTheme } from './resolveTheme';
+import type { DiffsThemeNames, HighlighterTypes } from '../../types';
+import { resolveHighlighterType } from '../highlighterType';
+import { createDiffsThemeResolver } from './themeResolver';
+import type { DiffsTheme } from './types';
 
 export function getResolvedOrResolveTheme(
-  themeName: DiffsThemeNames
-): ThemeRegistrationResolved | Promise<ThemeRegistrationResolved> {
-  return ResolvedThemes.get(themeName) ?? resolveTheme(themeName);
+  themeName: DiffsThemeNames,
+  backend: HighlighterTypes = resolveHighlighterType()
+): DiffsTheme | Promise<DiffsTheme> {
+  return createDiffsThemeResolver(backend).getResolvedOrResolveTheme(themeName);
 }

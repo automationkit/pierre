@@ -6,25 +6,43 @@
       "path": "apps/demo/tsconfig.json"
     },
     {
+      "path": "apps/diffshub/tsconfig.json"
+    },
+    {
       "path": "apps/docs/tsconfig.json"
     },
     {
       "path": "packages/diffs/tsconfig.json"
     },
     {
+      "path": "packages/highlights/tsconfig.json"
+    },
+    {
+      "path": "packages/path-store-wat/tsconfig.json"
+    },
+    {
+      "path": "packages/patches/tsconfig.json"
+    },
+    {
       "path": "packages/path-store/tsconfig.json"
+    },
+    {
+      "path": "packages/pipes/tsconfig.json"
+    },
+    {
+      "path": "packages/theme/tsconfig.json"
+    },
+    {
+      "path": "packages/theming/tsconfig.json"
     },
     {
       "path": "packages/trees/tsconfig.json"
     },
     {
-      "path": "packages/truncate/tsconfig.json"
+      "path": "packages/wat-tools/tsconfig.json"
     },
     {
-      "path": "packages/storage-elements/tsconfig.json"
-    },
-    {
-      "path": "packages/storage-elements-next/tsconfig.json"
+      "path": "packages/words/tsconfig.json"
     }
   ]
 }

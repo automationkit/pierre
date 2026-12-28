@@ -2,9 +2,10 @@ import { docsCodeSnippet } from '@/lib/docsCodeSnippet';
 
 export const REACT_QUICKSTART_INSTALL = docsCodeSnippet(
   'install.sh',
-  `bun add @pierre/trees
+  `pnpm add @pierre/trees
 # npm: npm install @pierre/trees
-# pnpm: pnpm add @pierre/trees`
+# bun: bun add @pierre/trees
+# yarn: yarn add @pierre/trees`
 );
 
 export const REACT_QUICKSTART_PROJECT_TREE = docsCodeSnippet(
@@ -46,7 +47,7 @@ export function SearchableTree({ paths }: { paths: readonly string[] }) {
   const { model } = useFileTree({
     paths,
     fileTreeSearchMode: 'hide-non-matches',
-    search: true,
+    search: false,
   });
   const selectedPaths = useFileTreeSelection(model);
   const search = useFileTreeSearch(model);
@@ -55,11 +56,15 @@ export function SearchableTree({ paths }: { paths: readonly string[] }) {
     <div className="space-y-3">
       <input
         value={search.value}
-        onChange={(event) => search.setValue(event.target.value)}
+        onChange={(event) => search.setValue(event.target.value || null)}
+        aria-label="Search files"
         placeholder="Search files"
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') search.close();
+        }}
       />
       <p>{selectedPaths.length} item(s) selected.</p>
-      <FileTree model={model} className="rounded-lg border" />
+      <FileTree model={model} style={{ height: 320 }} />
     </div>
   );
 }`

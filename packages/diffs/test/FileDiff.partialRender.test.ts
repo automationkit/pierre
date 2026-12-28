@@ -1,56 +1,12 @@
-import { describe, expect, test } from 'bun:test';
-import { JSDOM } from 'jsdom';
+import { afterAll, describe, expect, test } from 'bun:test';
 
 import { disposeHighlighter, FileDiff, parseDiffFromFile } from '../src';
 import type { DiffLineAnnotation } from '../src/types';
+import { installDom } from './domHarness';
 
-function installDom() {
-  const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
-    url: 'http://localhost',
-  });
-  const originalValues = {
-    document: Reflect.get(globalThis, 'document'),
-    Element: Reflect.get(globalThis, 'Element'),
-    HTMLElement: Reflect.get(globalThis, 'HTMLElement'),
-    HTMLPreElement: Reflect.get(globalThis, 'HTMLPreElement'),
-    HTMLStyleElement: Reflect.get(globalThis, 'HTMLStyleElement'),
-    Node: Reflect.get(globalThis, 'Node'),
-    ResizeObserver: Reflect.get(globalThis, 'ResizeObserver'),
-    SVGElement: Reflect.get(globalThis, 'SVGElement'),
-    window: Reflect.get(globalThis, 'window'),
-  };
-
-  class MockResizeObserver {
-    observe(_target: Element): void {}
-    unobserve(_target: Element): void {}
-    disconnect(): void {}
-  }
-
-  Object.assign(globalThis, {
-    document: dom.window.document,
-    Element: dom.window.Element,
-    HTMLElement: dom.window.HTMLElement,
-    HTMLPreElement: dom.window.HTMLPreElement,
-    HTMLStyleElement: dom.window.HTMLStyleElement,
-    Node: dom.window.Node,
-    ResizeObserver: MockResizeObserver,
-    SVGElement: dom.window.SVGElement,
-    window: dom.window,
-  });
-
-  return {
-    cleanup() {
-      for (const [key, value] of Object.entries(originalValues)) {
-        if (value === undefined) {
-          Reflect.deleteProperty(globalThis, key);
-        } else {
-          Object.assign(globalThis, { [key]: value });
-        }
-      }
-      dom.window.close();
-    },
-  };
-}
+afterAll(async () => {
+  await disposeHighlighter();
+});
 
 async function waitForRenderedCode(container: HTMLElement): Promise<void> {
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -62,8 +18,106 @@ async function waitForRenderedCode(container: HTMLElement): Promise<void> {
   throw new Error('Timed out waiting for FileDiff render');
 }
 
-describe('FileDiff partial render', () => {
-  test('keeps split columns aligned when trimming annotated deleted lines', async () => {
+describe('FileDiff window renders', () => {
+  test('a range change keeps the row elements that stay on screen', async () => {
+    const { cleanup } = installDom();
+    let instance: FileDiff<string> | undefined;
+    try {
+      const lines = Array.from({ length: 12 }, (_, index) => `line ${index}`);
+      const oldFile = { name: 'x.txt', contents: `${lines.join('\n')}\n` };
+      const newFile = {
+        name: 'x.txt',
+        contents: `${lines.with(6, 'changed').join('\n')}\n`,
+      };
+      const fileDiff = parseDiffFromFile(oldFile, newFile);
+      const fileContainer = document.createElement('div');
+      instance = new FileDiff<string>({
+        disableErrorHandling: true,
+        disableFileHeader: true,
+        diffStyle: 'unified',
+        expandUnchanged: true,
+      });
+      const renderRange = (startingLine: number) => ({
+        startingLine,
+        totalLines: 6,
+        bufferBefore: 0,
+        bufferAfter: 0,
+      });
+      const rowsByLine = (): Map<string, Element> => {
+        const content =
+          fileContainer.shadowRoot?.querySelector('[data-content]');
+        if (content == null) throw new Error('Expected a content column');
+        return new Map(
+          Array.from(content.children, (row) => [
+            `${row.getAttribute('data-line-type')}:${row.getAttribute('data-line')}`,
+            row,
+          ])
+        );
+      };
+      const gutterByLine = (): Map<string, Element> => {
+        const gutter = fileContainer.shadowRoot?.querySelector('[data-gutter]');
+        if (gutter == null) throw new Error('Expected a gutter column');
+        return new Map(
+          Array.from(gutter.children, (cell) => [
+            `${cell.getAttribute('data-line-type')}:${cell.getAttribute('data-column-number')}`,
+            cell,
+          ])
+        );
+      };
+
+      instance.render({
+        fileContainer,
+        fileDiff,
+        deferManagers: true,
+        preventEmit: true,
+        renderRange: renderRange(0),
+      });
+      await waitForRenderedCode(fileContainer);
+      const before = rowsByLine();
+      const gutterBefore = gutterByLine();
+      expect([...before.keys()]).toEqual([
+        'context-expanded:1',
+        'context-expanded:2',
+        'context:3',
+        'context:4',
+        'context:5',
+        'context:6',
+      ]);
+
+      instance.render({
+        fileContainer,
+        fileDiff,
+        deferManagers: true,
+        preventEmit: true,
+        renderRange: renderRange(3),
+      });
+      const after = rowsByLine();
+      expect([...after.keys()]).toEqual([
+        'context:4',
+        'context:5',
+        'context:6',
+        'change-deletion:7',
+        'change-addition:7',
+        'context:8',
+      ]);
+      const gutterAfter = gutterByLine();
+      for (const key of ['context:4', 'context:5', 'context:6']) {
+        expect<Element | undefined>(after.get(key)).toBe(before.get(key));
+        expect<Element | undefined>(gutterAfter.get(key)).toBe(
+          gutterBefore.get(key)
+        );
+      }
+    } finally {
+      instance?.cleanUp();
+      cleanup();
+    }
+  });
+
+  // Crash regression guard: re-rendering a narrower range over an annotated
+  // deleted line removes rows at the top of both split columns, where the
+  // annotation row sits beside the deletion. disableErrorHandling surfaces
+  // the reconciler's invariant errors as throws.
+  test('re-rendering a narrower range over an annotated deleted line does not throw', async () => {
     const { cleanup } = installDom();
     let instance: FileDiff<string> | undefined;
     try {
@@ -113,7 +167,133 @@ describe('FileDiff partial render', () => {
     } finally {
       instance?.cleanUp();
       cleanup();
-      await disposeHighlighter();
+    }
+  });
+
+  test('re-rendering a range that excludes the top removes file-level annotations', async () => {
+    const { cleanup } = installDom();
+    let instance: FileDiff<string> | undefined;
+    try {
+      const oldFile = { name: 'x.txt', contents: 'a\nb\nc\nd\n' };
+      const newFile = { name: 'x.txt', contents: 'a\nB\nc\nd\n' };
+      const fileDiff = parseDiffFromFile(oldFile, newFile);
+      const fileContainer = document.createElement('div');
+      const lineAnnotations: DiffLineAnnotation<string>[] = [
+        { side: 'deletions', lineNumber: 0, metadata: 'old-file' },
+        { side: 'additions', lineNumber: 0, metadata: 'new-file' },
+      ];
+      instance = new FileDiff<string>({
+        disableErrorHandling: true,
+        disableFileHeader: true,
+        diffStyle: 'split',
+      });
+
+      instance.render({
+        fileContainer,
+        fileDiff,
+        lineAnnotations,
+        deferManagers: true,
+        preventEmit: true,
+        renderRange: {
+          startingLine: 0,
+          totalLines: 2,
+          bufferBefore: 0,
+          bufferAfter: 0,
+        },
+      });
+      await waitForRenderedCode(fileContainer);
+
+      expect(
+        fileContainer.shadowRoot?.querySelectorAll(
+          '[data-line-annotation="-1,-1"]'
+        ).length
+      ).toBe(2);
+
+      instance.render({
+        fileContainer,
+        fileDiff,
+        lineAnnotations,
+        deferManagers: true,
+        preventEmit: true,
+        renderRange: {
+          startingLine: 1,
+          totalLines: 2,
+          bufferBefore: 0,
+          bufferAfter: 0,
+        },
+      });
+      await waitForRenderedCode(fileContainer);
+
+      expect(
+        fileContainer.shadowRoot?.querySelectorAll(
+          '[data-line-annotation="-1,-1"]'
+        ).length
+      ).toBe(0);
+    } finally {
+      instance?.cleanUp();
+      cleanup();
+    }
+  });
+
+  test('renders a new file from an explicit missing oldFile side', async () => {
+    const { cleanup } = installDom();
+    let instance: FileDiff<string> | undefined;
+    try {
+      const newFile = { name: 'new.txt', contents: 'alpha\nbeta\n' };
+      const fileContainer = document.createElement('div');
+      instance = new FileDiff<string>({
+        disableErrorHandling: true,
+        disableFileHeader: true,
+        diffStyle: 'split',
+      });
+
+      instance.render({
+        fileContainer,
+        oldFile: null,
+        newFile,
+        deferManagers: true,
+        preventEmit: true,
+      });
+      await waitForRenderedCode(fileContainer);
+
+      expect(instance.fileDiff?.type).toBe('new');
+      expect(instance.fileDiff?.isPartial).toBe(false);
+      expect(instance.fileDiff?.deletionLines).toEqual([]);
+      expect(instance.fileDiff?.additionLines).toEqual(['alpha\n', 'beta\n']);
+    } finally {
+      instance?.cleanUp();
+      cleanup();
+    }
+  });
+
+  test('renders a deleted file from an explicit missing newFile side', async () => {
+    const { cleanup } = installDom();
+    let instance: FileDiff<string> | undefined;
+    try {
+      const oldFile = { name: 'deleted.txt', contents: 'alpha\nbeta\n' };
+      const fileContainer = document.createElement('div');
+      instance = new FileDiff<string>({
+        disableErrorHandling: true,
+        disableFileHeader: true,
+        diffStyle: 'split',
+      });
+
+      instance.render({
+        fileContainer,
+        oldFile,
+        newFile: null,
+        deferManagers: true,
+        preventEmit: true,
+      });
+      await waitForRenderedCode(fileContainer);
+
+      expect(instance.fileDiff?.type).toBe('deleted');
+      expect(instance.fileDiff?.isPartial).toBe(false);
+      expect(instance.fileDiff?.deletionLines).toEqual(['alpha\n', 'beta\n']);
+      expect(instance.fileDiff?.additionLines).toEqual([]);
+    } finally {
+      instance?.cleanUp();
+      cleanup();
     }
   });
 });

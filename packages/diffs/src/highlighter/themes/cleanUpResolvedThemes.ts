@@ -1,6 +1,11 @@
-import { AttachedThemes, ResolvedThemes } from './constants';
+import type { HighlighterTypes } from '../../types';
+import { createDiffsThemeResolver } from './themeResolver';
 
-export function cleanUpResolvedThemes(): void {
-  ResolvedThemes.clear();
-  AttachedThemes.clear();
+/** Clear cached themes while preserving custom registrations for future instances. */
+export function cleanUpResolvedThemes(backend?: HighlighterTypes): void {
+  for (const name of backend == null
+    ? (['shiki-js', 'shiki-wasm', 'highlights'] as const)
+    : [backend]) {
+    createDiffsThemeResolver(name).clearResolvedThemes();
+  }
 }

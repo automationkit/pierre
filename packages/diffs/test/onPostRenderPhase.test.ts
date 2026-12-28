@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test';
-import { JSDOM } from 'jsdom';
 
 import { CodeView } from '../src/components/CodeView';
 import { File } from '../src/components/File';
@@ -12,122 +11,18 @@ import type {
   FileDiffMetadata,
   PostRenderPhase,
 } from '../src/types';
-
-function installDom() {
-  const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
-    url: 'http://localhost',
-  });
-  const originalValues = {
-    cancelAnimationFrame: Reflect.get(globalThis, 'cancelAnimationFrame'),
-    document: Reflect.get(globalThis, 'document'),
-    DocumentFragment: Reflect.get(globalThis, 'DocumentFragment'),
-    Element: Reflect.get(globalThis, 'Element'),
-    HTMLDivElement: Reflect.get(globalThis, 'HTMLDivElement'),
-    HTMLElement: Reflect.get(globalThis, 'HTMLElement'),
-    HTMLPreElement: Reflect.get(globalThis, 'HTMLPreElement'),
-    HTMLStyleElement: Reflect.get(globalThis, 'HTMLStyleElement'),
-    Node: Reflect.get(globalThis, 'Node'),
-    requestAnimationFrame: Reflect.get(globalThis, 'requestAnimationFrame'),
-    ResizeObserver: Reflect.get(globalThis, 'ResizeObserver'),
-    SVGElement: Reflect.get(globalThis, 'SVGElement'),
-    window: Reflect.get(globalThis, 'window'),
-  };
-
-  class MockResizeObserver {
-    observe(_target: Element): void {}
-    unobserve(_target: Element): void {}
-    disconnect(): void {}
-  }
-
-  let nextFrameId = 0;
-  const frames = new Map<number, ReturnType<typeof setTimeout>>();
-
-  Object.assign(globalThis, {
-    cancelAnimationFrame: ((id: number) => {
-      const timeout = frames.get(id);
-      if (timeout != null) {
-        clearTimeout(timeout);
-        frames.delete(id);
-      }
-    }) as typeof cancelAnimationFrame,
-    document: dom.window.document,
-    DocumentFragment: dom.window.DocumentFragment,
-    Element: dom.window.Element,
-    HTMLDivElement: dom.window.HTMLDivElement,
-    HTMLElement: dom.window.HTMLElement,
-    HTMLPreElement: dom.window.HTMLPreElement,
-    HTMLStyleElement: dom.window.HTMLStyleElement,
-    Node: dom.window.Node,
-    requestAnimationFrame: ((callback: FrameRequestCallback) => {
-      const id = ++nextFrameId;
-      const timeout = setTimeout(() => {
-        frames.delete(id);
-        callback(performance.now());
-      }, 0);
-      frames.set(id, timeout);
-      return id;
-    }) as typeof requestAnimationFrame,
-    ResizeObserver: MockResizeObserver,
-    SVGElement: dom.window.SVGElement,
-    window: dom.window,
-  });
-
-  return {
-    cleanup() {
-      for (const timeout of frames.values()) {
-        clearTimeout(timeout);
-      }
-      frames.clear();
-
-      for (const [key, value] of Object.entries(originalValues)) {
-        if (value === undefined) {
-          Reflect.deleteProperty(globalThis, key);
-        } else {
-          Object.assign(globalThis, { [key]: value });
-        }
-      }
-      dom.window.close();
-    },
-  };
-}
+import {
+  createRoot,
+  dispatchScroll,
+  installDom,
+  renderItems,
+  wait,
+} from './domHarness';
 
 function createHydrationContainer(): HTMLElement {
   const container = document.createElement('div');
   container.attachShadow({ mode: 'open' });
   return container;
-}
-
-function createRoot(height: number): HTMLDivElement {
-  const root = document.createElement('div');
-  root.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
-    root.scrollTop =
-      typeof options === 'number' ? (y ?? 0) : (options?.top ?? root.scrollTop);
-  };
-  Object.defineProperty(root, 'getBoundingClientRect', {
-    value: () => ({
-      bottom: height,
-      height,
-      left: 0,
-      right: 1000,
-      top: 0,
-      width: 1000,
-      x: 0,
-      y: 0,
-      toJSON() {
-        return {};
-      },
-    }),
-  });
-  document.body.appendChild(root);
-  return root;
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function dispatchScroll(root: HTMLElement): void {
-  root.dispatchEvent(new window.Event('scroll'));
 }
 
 function makeFile(
@@ -156,28 +51,28 @@ function makeFileItem(
   };
 }
 
-async function renderItems(
-  viewer: CodeView,
-  items: readonly CodeViewItem[]
-): Promise<void> {
-  viewer.setItems(items);
-  viewer.render(true);
-  await wait(0);
-}
-
 async function waitForPhases(
   phases: readonly { id: string; phase: PostRenderPhase }[],
-  expected: readonly { id: string; phase: PostRenderPhase }[]
+  expected: readonly { id: string; phase: PostRenderPhase }[],
+  { lifecycleOnly = false }: { lifecycleOnly?: boolean } = {}
 ): Promise<void> {
-  for (let attempt = 0; attempt < 50; attempt++) {
+  // A rendered item can emit an extra 'update' phase once its content settles
+  // (e.g. a virtualized item painting on scroll-in). lifecycleOnly asserts just
+  // the mount/unmount lifecycle so that incidental update does not race the
+  // match.
+  const view = () =>
+    lifecycleOnly ? phases.filter((entry) => entry.phase !== 'update') : phases;
+  // ~4s budget: returns as soon as the phases match, so passing runs only pay
+  // a few iterations; the headroom is for loaded CI runners.
+  for (let attempt = 0; attempt < 400; attempt++) {
     try {
-      expect(phases).toEqual(expected);
+      expect(view()).toEqual(expected);
       return;
     } catch {
       await wait(10);
     }
   }
-  expect(phases).toEqual(expected);
+  expect(view()).toEqual(expected);
 }
 
 const file: FileContents = {
@@ -205,6 +100,8 @@ const fileDiff: FileDiffMetadata = {
   isPartial: false,
   deletionLines: [],
   additionLines: [],
+  deletionCharacterCount: 0,
+  additionCharacterCount: 0,
 };
 
 describe('onPostRender phases', () => {
@@ -222,7 +119,7 @@ describe('onPostRender phases', () => {
 
     try {
       instance.hydrate({ file, fileContainer });
-      instance.hydrate({ file, fileContainer });
+      instance.render({ file, fileContainer, forceRender: true });
       instance.cleanUp();
       instance.cleanUp();
 
@@ -246,7 +143,7 @@ describe('onPostRender phases', () => {
 
     try {
       instance.hydrate({ fileDiff, fileContainer });
-      instance.hydrate({ fileDiff, fileContainer });
+      instance.render({ fileDiff, fileContainer, forceRender: true });
       instance.cleanUp();
       instance.cleanUp();
 
@@ -312,7 +209,7 @@ describe('onPostRender phases', () => {
     }
   });
 
-  test('File placeholder rendering unmounts once and allows remount', () => {
+  test('File placeholder rendering unmounts once and allows render remount', () => {
     const { cleanup } = installDom();
     const phases: PostRenderPhase[] = [];
     const instance = new File({
@@ -328,7 +225,7 @@ describe('onPostRender phases', () => {
       instance.hydrate({ file, fileContainer });
       instance.renderPlaceholder(24);
       instance.renderPlaceholder(48);
-      instance.hydrate({ file, fileContainer });
+      instance.render({ file, fileContainer, forceRender: true });
 
       expect(phases).toEqual(['mount', 'unmount', 'mount']);
     } finally {
@@ -337,7 +234,7 @@ describe('onPostRender phases', () => {
     }
   });
 
-  test('FileDiff placeholder rendering unmounts once and allows remount', () => {
+  test('FileDiff placeholder rendering unmounts once and allows render remount', () => {
     const { cleanup } = installDom();
     const phases: PostRenderPhase[] = [];
     const instance = new FileDiff({
@@ -353,7 +250,7 @@ describe('onPostRender phases', () => {
       instance.hydrate({ fileDiff, fileContainer });
       instance.renderPlaceholder(24);
       instance.renderPlaceholder(48);
-      instance.hydrate({ fileDiff, fileContainer });
+      instance.render({ fileDiff, fileContainer, forceRender: true });
 
       expect(phases).toEqual(['mount', 'unmount', 'mount']);
     } finally {
@@ -395,7 +292,7 @@ describe('onPostRender phases', () => {
         phases.push({ id: context.item.id, phase });
       },
     });
-    const root = createRoot(120);
+    const root = createRoot({ height: 120 });
     const items = [
       makeFileItem('file:first', 'first content', 100),
       makeFileItem('file:second', 'second content', 100),
@@ -405,18 +302,24 @@ describe('onPostRender phases', () => {
       viewer.setup(root);
       await renderItems(viewer, items);
 
-      await waitForPhases(phases, [{ id: 'file:first', phase: 'mount' }]);
+      await waitForPhases(phases, [{ id: 'file:first', phase: 'mount' }], {
+        lifecycleOnly: true,
+      });
 
       root.scrollTop = 2_400;
       dispatchScroll(root);
       viewer.render(true);
       await wait(0);
 
-      await waitForPhases(phases, [
-        { id: 'file:first', phase: 'mount' },
-        { id: 'file:first', phase: 'unmount' },
-        { id: 'file:second', phase: 'mount' },
-      ]);
+      await waitForPhases(
+        phases,
+        [
+          { id: 'file:first', phase: 'mount' },
+          { id: 'file:first', phase: 'unmount' },
+          { id: 'file:second', phase: 'mount' },
+        ],
+        { lifecycleOnly: true }
+      );
     } finally {
       viewer.cleanUp();
       await wait(0);

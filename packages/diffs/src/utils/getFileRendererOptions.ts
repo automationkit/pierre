@@ -1,10 +1,11 @@
 import type { FileOptions } from '../components/File';
 import type { FileRendererOptions } from '../renderers/FileRenderer';
+import { shouldUseTokenTransformer } from './shouldUseTokenTransformer';
 
 // Build the renderer option snapshot with direct property reads. CodeView item
 // options may inherit prototype getters, so object spread can miss values.
-export function getFileRendererOptions<LAnnotation>(
-  options: FileOptions<LAnnotation> | undefined
+export function getFileRendererOptions<LAnnotation, Caret>(
+  options: FileOptions<LAnnotation, Caret> | undefined
 ): FileRendererOptions {
   return {
     theme: options?.theme,
@@ -16,8 +17,9 @@ export function getFileRendererOptions<LAnnotation>(
     disableVirtualizationBuffers: options?.disableVirtualizationBuffers,
     stickyHeader: options?.stickyHeader,
     preferredHighlighter: options?.preferredHighlighter,
+    deferHydrationHighlight: options?.deferHydrationHighlight,
     useCSSClasses: options?.useCSSClasses,
-    useTokenTransformer: options?.useTokenTransformer,
+    useTokenTransformer: shouldUseTokenTransformer(options),
     tokenizeMaxLineLength: options?.tokenizeMaxLineLength,
     tokenizeMaxLength: options?.tokenizeMaxLength,
     unsafeCSS: options?.unsafeCSS,

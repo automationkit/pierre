@@ -1,8 +1,30 @@
-import type { CodeViewRenderedItem } from '../components/CodeView';
+import type {
+  CodeViewRenderedItem,
+  CodeViewSlotSnapshot,
+} from '../components/CodeView';
 
-export function areManagedSnapshotsEqual<LAnnotation>(
-  previous: CodeViewRenderedItem<LAnnotation>[] | undefined,
-  next: CodeViewRenderedItem<LAnnotation>[] | undefined
+export function areManagedSnapshotsEqual<LAnnotation, Caret>(
+  previous: CodeViewSlotSnapshot<LAnnotation, Caret> | undefined,
+  next: CodeViewSlotSnapshot<LAnnotation, Caret> | undefined
+): boolean {
+  if (previous == null || next == null) {
+    return previous === next;
+  }
+
+  if (
+    previous.header !== next.header ||
+    previous.footer !== next.footer ||
+    previous.searchPanel !== next.searchPanel
+  ) {
+    return false;
+  }
+
+  return areRenderedItemsEqual(previous.items, next.items);
+}
+
+function areRenderedItemsEqual<LAnnotation, Caret>(
+  previous: CodeViewRenderedItem<LAnnotation, Caret>[] | undefined,
+  next: CodeViewRenderedItem<LAnnotation, Caret>[] | undefined
 ): boolean {
   if (previous == null || next == null) {
     return previous === next;
@@ -21,6 +43,7 @@ export function areManagedSnapshotsEqual<LAnnotation>(
       previousItem.id !== nextItem.id ||
       previousItem.type !== nextItem.type ||
       previousItem.element !== nextItem.element ||
+      previousItem.instance !== nextItem.instance ||
       previousItem.version !== nextItem.version
     ) {
       return false;

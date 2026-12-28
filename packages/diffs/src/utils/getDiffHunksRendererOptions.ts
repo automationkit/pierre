@@ -1,10 +1,11 @@
 import type { FileDiffOptions } from '../components/FileDiff';
 import type { DiffHunksRendererOptions } from '../renderers/DiffHunksRenderer';
+import { shouldUseTokenTransformer } from './shouldUseTokenTransformer';
 
 // Build the renderer option snapshot with direct property reads. CodeView item
 // options may inherit prototype getters, so object spread can miss values.
-export function getDiffHunksRendererOptions<LAnnotation>(
-  options: FileDiffOptions<LAnnotation> | undefined
+export function getDiffHunksRendererOptions<LAnnotation, Caret>(
+  options: FileDiffOptions<LAnnotation, Caret> | undefined
 ): DiffHunksRendererOptions {
   return {
     theme: options?.theme,
@@ -15,8 +16,9 @@ export function getDiffHunksRendererOptions<LAnnotation>(
     disableVirtualizationBuffers: options?.disableVirtualizationBuffers,
     stickyHeader: options?.stickyHeader,
     preferredHighlighter: options?.preferredHighlighter,
+    deferHydrationHighlight: options?.deferHydrationHighlight,
     useCSSClasses: options?.useCSSClasses,
-    useTokenTransformer: options?.useTokenTransformer,
+    useTokenTransformer: shouldUseTokenTransformer<'diff'>(options),
     tokenizeMaxLineLength: options?.tokenizeMaxLineLength,
     tokenizeMaxLength: options?.tokenizeMaxLength,
     diffStyle: options?.diffStyle,
@@ -27,6 +29,8 @@ export function getDiffHunksRendererOptions<LAnnotation>(
         ? 'custom'
         : options?.hunkSeparators,
     expandUnchanged: options?.expandUnchanged,
+    loadDiffFiles: options?.loadDiffFiles,
+    parseDiffOptions: options?.parseDiffOptions,
     collapsedContextThreshold: options?.collapsedContextThreshold,
     lineDiffType: options?.lineDiffType,
     maxLineDiffLength: options?.maxLineDiffLength,

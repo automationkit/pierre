@@ -12,6 +12,7 @@ import {
   useFileTreeSearch,
   useFileTreeSelection,
 } from '@pierre/trees/react';
+import { useWindowScrollLock } from '@trees/_lib/useWindowScrollLock';
 import { useState } from 'react';
 
 import { ExampleCard } from '../_components/ExampleCard';
@@ -19,6 +20,7 @@ import {
   getContextMenuSideOffset,
   getFloatingContextMenuTriggerStyle,
 } from '../_lib/getFloatingContextMenuTriggerStyle';
+import { useDemoInput } from '../_lib/useDemoInput';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -47,6 +49,9 @@ function ClientRenderedContextMenu({
   >;
   item: ContextMenuItem;
 }) {
+  // Keep the portaled menu anchored: the tree already blocks its own pane's
+  // scroll, and this blocks the window-level scroll the page owns.
+  useWindowScrollLock();
   const itemType = item.kind === 'directory' ? 'Folder' : 'File';
 
   return (
@@ -103,12 +108,13 @@ function ClientRenderedExample({
   const middleScrollPath = 'src/components/feature-13.ts';
   const lastScrollPath = 'README.md';
   const initialActivePath = paths.at(-1) ?? null;
+  const input = useDemoInput(paths);
   const { model } = useFileTree({
     flattenEmptyDirectories,
     initialExpansion: 'open',
     initialSelectedPaths:
       initialActivePath == null ? undefined : [initialActivePath],
-    paths,
+    ...input,
     search: true,
     initialVisibleRowCount: viewportHeight / 30,
   });
@@ -255,10 +261,11 @@ function ServerRenderedExample({
   preloadedData,
   viewportHeight,
 }: ReactDemoClientProps) {
+  const input = useDemoInput(paths);
   const { model } = useFileTree({
     flattenEmptyDirectories,
     initialExpansion: 'open',
-    paths,
+    ...input,
     search: true,
     initialVisibleRowCount: viewportHeight / 30,
   } satisfies DemoFileTreeOptions);

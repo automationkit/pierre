@@ -2,11 +2,12 @@ import type { ReactNode } from 'react';
 
 import {
   CUSTOM_HEADER_SLOT_ID,
+  HEADER_FILENAME_SUFFIX_SLOT_ID,
   HEADER_METADATA_SLOT_ID,
   HEADER_PREFIX_SLOT_ID,
 } from '../../constants';
 import type { GetHoveredLineResult } from '../../managers/InteractionManager';
-import type { FileDiffMetadata } from '../../types';
+import type { DiffLineAnnotation, FileDiffMetadata } from '../../types';
 import { getLineAnnotationName } from '../../utils/getLineAnnotationName';
 import { getMergeConflictActionSlotName } from '../../utils/getMergeConflictActionSlotName';
 import {
@@ -16,28 +17,46 @@ import {
 import { GutterUtilitySlotStyles, MergeConflictSlotStyles } from '../constants';
 import type { DiffBasePropsReact } from '../types';
 
-interface RenderDiffChildrenProps<LAnnotation, T> {
+interface RenderDiffChildrenProps<LAnnotation, Caret, T> {
   fileDiff: FileDiffMetadata;
   actions?: (MergeConflictDiffAction | undefined)[];
-  renderCustomHeader: DiffBasePropsReact<LAnnotation>['renderCustomHeader'];
-  renderHeaderPrefix: DiffBasePropsReact<LAnnotation>['renderHeaderPrefix'];
-  renderHeaderMetadata: DiffBasePropsReact<LAnnotation>['renderHeaderMetadata'];
-  renderAnnotation: DiffBasePropsReact<LAnnotation>['renderAnnotation'];
-  renderGutterUtility: DiffBasePropsReact<LAnnotation>['renderGutterUtility'];
+  renderCustomHeader: DiffBasePropsReact<
+    LAnnotation,
+    Caret
+  >['renderCustomHeader'];
+  renderHeaderPrefix: DiffBasePropsReact<
+    LAnnotation,
+    Caret
+  >['renderHeaderPrefix'];
+  renderHeaderFilenameSuffix?: DiffBasePropsReact<
+    LAnnotation,
+    Caret
+  >['renderHeaderFilenameSuffix'];
+  renderHeaderMetadata: DiffBasePropsReact<
+    LAnnotation,
+    Caret
+  >['renderHeaderMetadata'];
+  renderAnnotation: DiffBasePropsReact<LAnnotation, Caret>['renderAnnotation'];
+  renderGutterUtility: DiffBasePropsReact<
+    LAnnotation,
+    Caret
+  >['renderGutterUtility'];
   renderMergeConflictUtility?(
     action: MergeConflictDiffAction,
     getInstance: () => T | undefined
   ): ReactNode;
-  lineAnnotations: DiffBasePropsReact<LAnnotation>['lineAnnotations'];
+  lineAnnotations: DiffBasePropsReact<LAnnotation, Caret>['lineAnnotations'];
   getHoveredLine(): GetHoveredLineResult<'diff'> | undefined;
   getInstance?(): T | undefined;
+  getAnnotationSlotName?(annotation: DiffLineAnnotation<LAnnotation>): string;
 }
 
-export function renderDiffChildren<LAnnotation, T>({
+export function renderDiffChildren<LAnnotation, Caret, T>({
   fileDiff,
   actions,
   renderCustomHeader,
   renderHeaderPrefix,
+  renderHeaderFilenameSuffix,
   renderHeaderMetadata,
   renderAnnotation,
   renderGutterUtility,
@@ -45,9 +64,11 @@ export function renderDiffChildren<LAnnotation, T>({
   lineAnnotations,
   getHoveredLine,
   getInstance,
-}: RenderDiffChildrenProps<LAnnotation, T>): ReactNode {
+  getAnnotationSlotName = getLineAnnotationName,
+}: RenderDiffChildrenProps<LAnnotation, Caret, T>): ReactNode {
   const customHeader = renderCustomHeader?.(fileDiff);
   const prefix = renderHeaderPrefix?.(fileDiff);
+  const suffix = renderHeaderFilenameSuffix?.(fileDiff);
   const metadata = renderHeaderMetadata?.(fileDiff);
   return (
     <>
@@ -56,6 +77,9 @@ export function renderDiffChildren<LAnnotation, T>({
       ) : (
         <>
           {prefix != null && <div slot={HEADER_PREFIX_SLOT_ID}>{prefix}</div>}
+          {suffix != null && (
+            <div slot={HEADER_FILENAME_SUFFIX_SLOT_ID}>{suffix}</div>
+          )}
           {metadata != null && (
             <div slot={HEADER_METADATA_SLOT_ID}>{metadata}</div>
           )}
@@ -63,8 +87,8 @@ export function renderDiffChildren<LAnnotation, T>({
       )}
       {renderAnnotation != null &&
         lineAnnotations?.map((annotation, index) => (
-          <div key={index} slot={getLineAnnotationName(annotation)}>
-            {renderAnnotation(annotation)}
+          <div key={index} slot={getAnnotationSlotName(annotation)}>
+            {renderAnnotation(annotation, fileDiff)}
           </div>
         ))}
       {actions != null &&

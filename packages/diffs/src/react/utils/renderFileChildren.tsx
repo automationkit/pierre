@@ -2,38 +2,47 @@ import type { ReactNode } from 'react';
 
 import {
   CUSTOM_HEADER_SLOT_ID,
+  HEADER_FILENAME_SUFFIX_SLOT_ID,
   HEADER_METADATA_SLOT_ID,
   HEADER_PREFIX_SLOT_ID,
 } from '../../constants';
 import type { GetHoveredLineResult } from '../../managers/InteractionManager';
-import type { FileContents } from '../../types';
+import type { FileContents, LineAnnotation } from '../../types';
 import { getLineAnnotationName } from '../../utils/getLineAnnotationName';
 import { GutterUtilitySlotStyles } from '../constants';
 import type { FileProps } from '../types';
 
-interface RenderFileChildrenProps<LAnnotation> {
+interface RenderFileChildrenProps<LAnnotation, Caret> {
   file: FileContents;
-  renderCustomHeader: FileProps<LAnnotation>['renderCustomHeader'];
-  renderHeaderPrefix: FileProps<LAnnotation>['renderHeaderPrefix'];
-  renderHeaderMetadata: FileProps<LAnnotation>['renderHeaderMetadata'];
-  renderAnnotation: FileProps<LAnnotation>['renderAnnotation'];
-  lineAnnotations: FileProps<LAnnotation>['lineAnnotations'];
-  renderGutterUtility: FileProps<LAnnotation>['renderGutterUtility'];
+  renderCustomHeader: FileProps<LAnnotation, Caret>['renderCustomHeader'];
+  renderHeaderPrefix: FileProps<LAnnotation, Caret>['renderHeaderPrefix'];
+  renderHeaderFilenameSuffix?: FileProps<
+    LAnnotation,
+    Caret
+  >['renderHeaderFilenameSuffix'];
+  renderHeaderMetadata: FileProps<LAnnotation, Caret>['renderHeaderMetadata'];
+  renderAnnotation: FileProps<LAnnotation, Caret>['renderAnnotation'];
+  lineAnnotations: FileProps<LAnnotation, Caret>['lineAnnotations'];
+  renderGutterUtility: FileProps<LAnnotation, Caret>['renderGutterUtility'];
   getHoveredLine(): GetHoveredLineResult<'file'> | undefined;
+  getAnnotationSlotName?(annotation: LineAnnotation<LAnnotation>): string;
 }
 
-export function renderFileChildren<LAnnotation>({
+export function renderFileChildren<LAnnotation, Caret>({
   file,
   renderCustomHeader,
   renderHeaderPrefix,
+  renderHeaderFilenameSuffix,
   renderHeaderMetadata,
   renderAnnotation,
   lineAnnotations,
   renderGutterUtility,
   getHoveredLine,
-}: RenderFileChildrenProps<LAnnotation>): ReactNode {
+  getAnnotationSlotName = getLineAnnotationName,
+}: RenderFileChildrenProps<LAnnotation, Caret>): ReactNode {
   const customHeader = renderCustomHeader?.(file);
   const prefix = renderHeaderPrefix?.(file);
+  const suffix = renderHeaderFilenameSuffix?.(file);
   const metadata = renderHeaderMetadata?.(file);
   return (
     <>
@@ -42,6 +51,9 @@ export function renderFileChildren<LAnnotation>({
       ) : (
         <>
           {prefix != null && <div slot={HEADER_PREFIX_SLOT_ID}>{prefix}</div>}
+          {suffix != null && (
+            <div slot={HEADER_FILENAME_SUFFIX_SLOT_ID}>{suffix}</div>
+          )}
           {metadata != null && (
             <div slot={HEADER_METADATA_SLOT_ID}>{metadata}</div>
           )}
@@ -49,8 +61,8 @@ export function renderFileChildren<LAnnotation>({
       )}
       {renderAnnotation != null &&
         lineAnnotations?.map((annotation, index) => (
-          <div key={index} slot={getLineAnnotationName(annotation)}>
-            {renderAnnotation(annotation)}
+          <div key={index} slot={getAnnotationSlotName(annotation)}>
+            {renderAnnotation(annotation, file)}
           </div>
         ))}
       {renderGutterUtility != null && (

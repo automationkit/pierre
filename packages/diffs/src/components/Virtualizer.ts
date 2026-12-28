@@ -1,15 +1,40 @@
-import { queueRender } from '../managers/UniversalRenderingManager';
-import type { VirtualWindowSpecs } from '../types';
+import {
+  dequeueRender,
+  queueRender,
+} from '../managers/UniversalRenderingManager';
+import type { ScrollRequestResult, VirtualWindowSpecs } from '../types';
 import { areVirtualWindowSpecsEqual } from '../utils/areVirtualWindowSpecsEqual';
 import { createWindowFromScrollPosition } from '../utils/createWindowFromScrollPosition';
+import { getCSSZoom } from '../utils/cssZoom';
+import { isUserScrollInput } from '../utils/isUserScrollInput';
+import { isFirefox, isSafari } from '../utils/platform';
+import { roundToDevicePixel } from '../utils/roundToDevicePixel';
 
 interface SubscribedInstance {
+  readonly scale?: number;
   onRender(dirty: boolean): boolean;
   reconcileHeights(): boolean;
   setVisibility(visible: boolean): void;
 }
 
+// A pending request to scroll a vertical span, such as a line, into view.
+export interface SpanScrollRequest {
+  // Read again after every render pass, since edits and anchor fixes move it.
+  resolveSpan(): { top: number; height: number } | undefined;
+  align: ScrollLogicalPosition;
+  onDone(result: ScrollRequestResult): void;
+}
+
+// User input that takes over scrolling from a pending span scroll.
+const USER_SCROLL_EVENTS = [
+  'wheel',
+  'touchstart',
+  'pointerdown',
+  'keydown',
+] as const;
+
 interface ScrollAnchor {
+  rectScale: number;
   fileElement: HTMLElement;
   fileTypeOffset: 'top' | 'bottom';
   fileOffset: number;
@@ -28,8 +53,13 @@ export interface VirtualizerConfig {
   overscrollSize: number;
   /** Margin used by IntersectionObserver to decide when items should be considered visible. */
   intersectionObserverMargin: number;
-  /** Enables noisy resize logs to help tune metrics and investigate scroll jitter. */
+  /** Enables development-only resize logs to help tune metrics and investigate scroll jitter. */
   resizeDebugging: boolean;
+}
+
+export interface VirtualizerScrollOptions {
+  top: number;
+  behavior?: ScrollBehavior;
 }
 
 const DEFAULT_VIRTUALIZER_CONFIG: VirtualizerConfig = {
@@ -62,12 +92,18 @@ export class Virtualizer {
   private visibleInstances: Map<HTMLElement, SubscribedInstance> = new Map();
   private visibleInstancesDirty: boolean = false;
   private instancesChanged: Set<SubscribedInstance> = new Set();
+  // Instances whose content was (re)painted outside a virtualizer-driven
+  // onRender — host/React render calls, async highlight completions — and
+  // still need a measured-height reconciliation pass. See
+  // requestHeightReconcile.
+  private reconcileQueue: Set<SubscribedInstance> = new Set();
 
   private scrollDirty = true;
   private heightDirty = true;
   private scrollHeightDirty = true;
   private renderedObservers = 0;
   private connectQueue: Map<HTMLElement, SubscribedInstance> = new Map();
+  private spanScrollRequest: SpanScrollRequest | undefined;
 
   constructor(config?: Partial<VirtualizerConfig>) {
     this.config = { ...DEFAULT_VIRTUALIZER_CONFIG, ...config };
@@ -94,20 +130,30 @@ export class Virtualizer {
     } else {
       this.setupElement(contentContainer);
     }
+    const inputTarget = root instanceof Document ? window : root;
+    for (const type of USER_SCROLL_EVENTS) {
+      inputTarget.addEventListener(type, this.handleUserScrollInput, {
+        passive: true,
+      });
+    }
 
-    // FIXME(amadeus): Remove me before release
-    window.__INSTANCE = this;
-    window.__TOGGLE = () => {
-      if (Virtualizer.__STOP) {
-        Virtualizer.__STOP = false;
-        const scroller = this.getScrollContainerElement() ?? window;
-        scroller.scrollTo({ top: Virtualizer.__lastScrollPosition });
-        queueRender(this.computeRenderRangeAndEmit);
-      } else {
-        Virtualizer.__lastScrollPosition = this.getScrollTop();
-        Virtualizer.__STOP = true;
-      }
-    };
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development'
+    ) {
+      window.__INSTANCE = this;
+      window.__TOGGLE = () => {
+        if (Virtualizer.__STOP) {
+          Virtualizer.__STOP = false;
+          const scroller = this.getScrollContainerElement() ?? window;
+          scroller.scrollTo({ top: Virtualizer.__lastScrollPosition });
+          queueRender(this.computeRenderRangeAndEmit);
+        } else {
+          Virtualizer.__lastScrollPosition = this.getScrollTop();
+          Virtualizer.__STOP = true;
+        }
+      };
+    }
     for (const [container, instance] of this.connectQueue.entries()) {
       this.connect(container, instance);
     }
@@ -124,7 +170,20 @@ export class Virtualizer {
     queueRender(this.computeRenderRangeAndEmit);
   }
 
-  getWindowSpecs(): VirtualWindowSpecs {
+  // The render loop only reconciles heights for instances it repainted
+  // itself, but content can also land outside a virtualizer pass (a
+  // host/React-driven render call, an async highlight completion). Those
+  // renders queue themselves here so their measured line deltas — wrapped
+  // lines, annotation heights — are re-captured; otherwise a layout reset
+  // (e.g. an edit-session exit recompute) leaves the instance stuck on its
+  // baseline estimate and its placeholder renders the wrong height.
+  requestHeightReconcile(instance: SubscribedInstance): void {
+    this.reconcileQueue.add(instance);
+    queueRender(this.computeRenderRangeAndEmit);
+  }
+
+  // Keep the file origin fixed and express distances from it in file pixels.
+  getWindowSpecs(fileTop = 0, scale = 1): VirtualWindowSpecs {
     if (this.windowSpecs.top === 0 && this.windowSpecs.bottom === 0) {
       this.windowSpecs = createWindowFromScrollPosition({
         scrollTop: this.getScrollTop(),
@@ -133,7 +192,17 @@ export class Virtualizer {
         overscrollSize: this.config.overscrollSize,
       });
     }
-    return this.windowSpecs;
+    if (scale === 1) {
+      return this.windowSpecs;
+    }
+    return {
+      top: fileTop + (this.windowSpecs.top - fileTop) / scale,
+      bottom: fileTop + (this.windowSpecs.bottom - fileTop) / scale,
+    };
+  }
+
+  getRoot(): HTMLElement | Document | undefined {
+    return this.root;
   }
 
   isInstanceVisible(elementTop: number, elementHeight: number): boolean {
@@ -154,7 +223,11 @@ export class Virtualizer {
         if (blockSize !== this.scrollHeight) {
           this.scrollHeightDirty = true;
           shouldQueueUpdate = true;
-          if (this.config.resizeDebugging) {
+          if (
+            typeof process !== 'undefined' &&
+            process.env.NODE_ENV === 'development' &&
+            this.config.resizeDebugging
+          ) {
             console.log('Virtualizer: content size change', this.__id, {
               sizeChange: blockSize - lastSize,
               newSize: blockSize,
@@ -164,14 +237,21 @@ export class Virtualizer {
         }
       } else {
         if (entry.target === this.root) {
-          if (blockSize !== this.height) {
+          // Compare the same viewport size getHeight caches. Borders and
+          // fractional observer sizes must not turn width changes into
+          // height changes that schedule every subscribed file.
+          if (this.root.clientHeight !== this.height) {
             this.heightDirty = true;
             shouldQueueUpdate = true;
           }
         } else if (entry.target === this.contentContainer) {
           this.scrollHeightDirty = true;
           shouldQueueUpdate = true;
-          if (this.config.resizeDebugging) {
+          if (
+            typeof process !== 'undefined' &&
+            process.env.NODE_ENV === 'development' &&
+            this.config.resizeDebugging
+          ) {
             console.log('Virtualizer: scroller size change', this.__id, {
               sizeChange: blockSize - lastSize,
               newSize: blockSize,
@@ -216,6 +296,12 @@ export class Virtualizer {
   }
 
   cleanUp(): void {
+    dequeueRender(this.computeRenderRangeAndEmit);
+    const inputTarget = this.root instanceof Document ? window : this.root;
+    for (const type of USER_SCROLL_EVENTS) {
+      inputTarget?.removeEventListener(type, this.handleUserScrollInput);
+    }
+    this.finishSpanScroll('cancelled');
     this.resizeObserver?.disconnect();
     this.resizeObserver = undefined;
     this.intersectionObserver?.disconnect();
@@ -228,19 +314,46 @@ export class Virtualizer {
     this.observers.clear();
     this.visibleInstances.clear();
     this.instancesChanged.clear();
+    this.reconcileQueue.clear();
     this.connectQueue.clear();
     this.visibleInstancesDirty = false;
     this.windowSpecs = { top: 0, bottom: 0 };
     this.scrollTop = 0;
     this.height = 0;
     this.scrollHeight = 0;
+    this.scrollDirty = true;
+    this.heightDirty = true;
+    this.scrollHeightDirty = true;
   }
 
   getOffsetInScrollContainer(element: HTMLElement): number {
-    return (
+    return this.measureFile(element).top;
+  }
+
+  /** @internal Measure the file origin and relative zoom in scroll container pixels. */
+  measureFile(
+    element: HTMLElement,
+    previousScale?: number
+  ): { top: number; scale: number } {
+    const root = this.getScrollContainerElement();
+    const zoom = root == null ? 1 : getCSSZoom(root);
+    const fileZoom = element.currentCSSZoom;
+    const scale =
+      fileZoom == null ? legacyFileZoom(element, root) : fileZoom / zoom;
+    // A line request can precede resize delivery. Do not clamp the
+    // current or requested position to the old scroll extent.
+    if (
+      this.spanScrollRequest != null &&
+      previousScale != null &&
+      previousScale !== scale
+    ) {
+      this.scrollDirty = true;
+      this.scrollHeightDirty = true;
+    }
+    const top =
       this.getScrollTop() +
-      getRelativeBoundingTop(element, this.getScrollContainerElement())
-    );
+      getRelativeOffset(element, root, zoom, fileZoom == null ? scale : 1);
+    return { top, scale };
   }
 
   connect(container: HTMLElement, instance: SubscribedInstance): () => void {
@@ -270,6 +383,8 @@ export class Virtualizer {
     }
     this.intersectionObserver?.unobserve(container);
     this.observers.delete(container);
+    this.instancesChanged.delete(instance);
+    this.reconcileQueue.delete(instance);
     if (this.visibleInstances.delete(container)) {
       this.visibleInstancesDirty = true;
     }
@@ -278,7 +393,12 @@ export class Virtualizer {
   }
 
   private handleWindowResize = () => {
-    if (Virtualizer.__STOP || window.innerHeight === this.height) {
+    if (
+      (typeof process !== 'undefined' &&
+        process.env.NODE_ENV === 'development' &&
+        Virtualizer.__STOP) ||
+      window.innerHeight === this.height
+    ) {
       return;
     }
     this.heightDirty = true;
@@ -287,7 +407,9 @@ export class Virtualizer {
 
   private handleWindowScroll = () => {
     if (
-      Virtualizer.__STOP ||
+      (typeof process !== 'undefined' &&
+        process.env.NODE_ENV === 'development' &&
+        Virtualizer.__STOP) ||
       this.root == null ||
       !(this.root instanceof Document)
     ) {
@@ -299,7 +421,9 @@ export class Virtualizer {
 
   private handleElementScroll = () => {
     if (
-      Virtualizer.__STOP ||
+      (typeof process !== 'undefined' &&
+        process.env.NODE_ENV === 'development' &&
+        Virtualizer.__STOP) ||
       this.root == null ||
       this.root instanceof Document
     ) {
@@ -310,21 +434,15 @@ export class Virtualizer {
   };
 
   private computeRenderRangeAndEmit = () => {
-    if (Virtualizer.__STOP) {
-      return;
-    }
-    const wrapperDirty = this.heightDirty || this.scrollHeightDirty;
     if (
-      !this.scrollDirty &&
-      !this.scrollHeightDirty &&
-      !this.heightDirty &&
-      this.renderedObservers === this.observers.size &&
-      !this.visibleInstancesDirty &&
-      this.instancesChanged.size === 0
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development' &&
+      Virtualizer.__STOP
     ) {
-      // NOTE(amadeus): Is this a safe assumption/optimization?
       return;
     }
+    let wrapperDirty = this.heightDirty || this.scrollHeightDirty;
+    let instancesHaveChanged = this.instancesChanged.size > 0;
 
     // If we got an emitted update from a bunch of instances, we should skip
     // the window check first and attempt to render with existing logic first
@@ -337,18 +455,27 @@ export class Virtualizer {
         overscrollSize: this.config.overscrollSize,
       });
       if (
+        !wrapperDirty &&
         areVirtualWindowSpecsEqual(this.windowSpecs, windowSpecs) &&
         this.renderedObservers === this.observers.size &&
         !this.visibleInstancesDirty &&
-        this.instancesChanged.size === 0
+        this.reconcileQueue.size === 0
       ) {
+        this.advanceSpanScroll(true);
         return;
       }
       this.windowSpecs = windowSpecs;
     }
     this.visibleInstancesDirty = false;
     this.renderedObservers = this.observers.size;
-    const anchor = this.getScrollAnchor(this.height);
+    // Skip anchoring while a span scroll is pending, otherwise the anchor fix
+    // would undo the scroll it's making.
+    const anchor =
+      this.spanScrollRequest == null
+        ? this.getScrollAnchor(this.height)
+        : undefined;
+    // The anchor scan can detect a zoom change before resize delivery.
+    wrapperDirty ||= this.scrollHeightDirty;
     const updatedInstances = new Set<SubscribedInstance>();
     // NOTE(amadeus): If the wrapper is dirty, we need to force every component
     // to re-render
@@ -367,17 +494,30 @@ export class Virtualizer {
     }
 
     this.scrollFix(anchor);
-    // Scroll fix may have marked the dom as dirty, but if there instance
-    // changes, we should definitely mark as dirty
-    if (this.instancesChanged.size > 0) {
+
+    for (const instance of updatedInstances) {
+      this.reconcileQueue.delete(instance);
+      instance.reconcileHeights();
+    }
+    // Reconcile externally-rendered instances that may have new heights
+    for (const instance of this.reconcileQueue) {
+      if (instance.reconcileHeights()) {
+        instancesHaveChanged = true;
+      }
+    }
+    this.reconcileQueue.clear();
+    instancesHaveChanged ||= this.instancesChanged.size > 0;
+    // This has to run before markDOMDirty below, otherwise its scroll reads
+    // would clear the flags the next pass needs to re-render.
+    this.advanceSpanScroll(!instancesHaveChanged && !wrapperDirty);
+
+    // Reconciliation reads virtualized offsets and can consume dirty geometry
+    // flags, so mark after it when an instance update needs a corrected pass.
+    if (instancesHaveChanged) {
       this.markDOMDirty();
     }
 
-    for (const instance of updatedInstances) {
-      instance.reconcileHeights();
-    }
-
-    if (this.instancesChanged.size > 0 || wrapperDirty) {
+    if (instancesHaveChanged || wrapperDirty) {
       queueRender(this.computeRenderRangeAndEmit);
     }
     updatedInstances.clear();
@@ -391,12 +531,19 @@ export class Virtualizer {
     const scrollContainer = this.getScrollContainerElement();
     const { lineIndex, lineOffset, fileElement, fileOffset, fileTypeOffset } =
       anchor;
+    const zoom = scrollContainer == null ? 1 : getCSSZoom(scrollContainer);
+    const { rectScale } = anchor;
     if (lineIndex != null && lineOffset != null) {
       const element = fileElement.shadowRoot?.querySelector(
         `[data-line][data-line-index="${lineIndex}"]`
       );
       if (element instanceof HTMLElement) {
-        const top = getRelativeBoundingTop(element, scrollContainer);
+        const top = getRelativeOffset(
+          element,
+          scrollContainer,
+          zoom,
+          rectScale
+        );
         if (top !== lineOffset) {
           const scrollOffset = top - lineOffset;
           this.applyScrollFix(scrollOffset);
@@ -404,16 +551,15 @@ export class Virtualizer {
         return;
       }
     }
-    const top = getRelativeBoundingTop(fileElement, scrollContainer);
-    if (fileTypeOffset === 'top') {
-      if (top !== fileOffset) {
-        this.applyScrollFix(top - fileOffset);
-      }
-    } else {
-      const bottom = top + fileElement.getBoundingClientRect().height;
-      if (bottom !== fileOffset) {
-        this.applyScrollFix(bottom - fileOffset);
-      }
+    const offset = getRelativeOffset(
+      fileElement,
+      scrollContainer,
+      zoom,
+      rectScale,
+      fileTypeOffset
+    );
+    if (offset !== fileOffset) {
+      this.applyScrollFix(offset - fileOffset);
     }
   }
 
@@ -423,16 +569,18 @@ export class Virtualizer {
         top: window.scrollY + scrollOffset,
         behavior: 'instant',
       });
+    } else if (isFirefox()) {
+      // Older Firefox truncates scrollTop, losing fractions on every fix.
+      this.root.scrollBy({ top: scrollOffset, behavior: 'instant' });
     } else {
       this.root.scrollTo({
-        top: this.root.scrollTop + scrollOffset,
+        top: roundToDevicePixel(this.root.scrollTop + scrollOffset),
         behavior: 'instant',
       });
     }
     // Because we fixed our scroll positions, it means something resized or
     // moved around, so we should mark everything as dirty so the
-    // reconciliation call will get the latest data when figuring calling
-    // .getOffsetInScrollContainer
+    // next file measurement reads the updated scroll position.
     this.markDOMDirty();
   }
 
@@ -440,12 +588,36 @@ export class Virtualizer {
   // top that's visible to use as a relative marker for how to fix scroll
   // position after issuing dom updates
   private getScrollAnchor(viewportHeight: number): ScrollAnchor | undefined {
+    if (this.visibleInstances.size === 0) {
+      return undefined;
+    }
     const scrollContainer = this.getScrollContainerElement();
+    const zoom = scrollContainer != null ? getCSSZoom(scrollContainer) : 1;
+    const portTop = getScrollportTop(scrollContainer, zoom);
     let bestAnchor: ScrollAnchor | undefined;
+    // Share ancestor style reads only within this scan, before any DOM writes.
+    let ancestorZooms: Map<Element, number> | undefined;
 
-    for (const [fileElement] of this.visibleInstances.entries()) {
-      const fileTop = getRelativeBoundingTop(fileElement, scrollContainer);
-      const fileBottom = fileTop + fileElement.offsetHeight;
+    for (const [fileElement, instance] of this.visibleInstances.entries()) {
+      // Scroll can precede resize delivery. Use the same live rectangle
+      // scale before and after rendering, even if cached file offsets lag.
+      const fileZoom = fileElement.currentCSSZoom;
+      let rectScale = 1;
+      if (fileZoom == null) {
+        if (this.visibleInstances.size > 1) {
+          ancestorZooms ??= new Map();
+        }
+        rectScale = legacyFileZoom(fileElement, scrollContainer, ancestorZooms);
+      }
+      const scale = fileZoom == null ? rectScale : fileZoom / zoom;
+      // A fixed-size wrapper can change zoom without a resize notification.
+      if (instance.scale != null && instance.scale !== scale) {
+        this.markDOMDirty();
+      }
+      const origin = rectOrigin(portTop, rectScale);
+      const rect = fileElement.getBoundingClientRect();
+      const fileTop = (rect.top * rectScale - origin) / zoom;
+      const fileBottom = (rect.bottom * rectScale - origin) / zoom;
 
       // Determine file offset and type based on position
       // Only use bottom anchor when entire file is above viewport
@@ -474,7 +646,8 @@ export class Virtualizer {
           const lineIndex = line.dataset.lineIndex;
           if (lineIndex == null) continue;
 
-          const lineOffset = getRelativeBoundingTop(line, scrollContainer);
+          const lineOffset =
+            (line.getBoundingClientRect().top * rectScale - origin) / zoom;
 
           // Ignore lines with negative offsets (above viewport top)
           if (lineOffset < 0) continue;
@@ -528,6 +701,7 @@ export class Virtualizer {
 
       if (shouldReplace) {
         bestAnchor = {
+          rectScale,
           fileElement,
           fileTypeOffset,
           fileOffset,
@@ -579,7 +753,8 @@ export class Virtualizer {
     // );
   };
 
-  private getScrollTop() {
+  /** Return the logical vertical position for the scroll container */
+  public getScrollTop(): number {
     if (!this.scrollDirty) {
       return this.scrollTop;
     }
@@ -596,12 +771,127 @@ export class Virtualizer {
 
     // Lets always make sure to clamp scroll position cases of
     // over/bounce scroll
-    scrollTop = Math.max(
+    scrollTop = this.clampScrollTop(scrollTop);
+    this.scrollTop = scrollTop;
+    return scrollTop;
+  }
+
+  /** Scroll to a logical vertical position and queue the normal render pass. */
+  public scrollTo(options: VirtualizerScrollOptions): void {
+    // The newest scroll request wins, so a pending span scroll is dropped.
+    const { spanScrollRequest: replaced } = this;
+    this.spanScrollRequest = undefined;
+    this.writeScrollTop(options);
+    replaced?.onDone('cancelled');
+  }
+
+  private writeScrollTop({
+    top,
+    behavior = 'auto',
+  }: VirtualizerScrollOptions): void {
+    const { root } = this;
+    if (root == null) {
+      return;
+    }
+
+    const scrollTop = this.clampScrollTop(top);
+    if (root instanceof Document) {
+      window.scrollTo({ top: scrollTop, behavior });
+    } else {
+      root.scrollTo({ top: scrollTop, behavior });
+    }
+    this.scrollDirty = true;
+    queueRender(this.computeRenderRangeAndEmit);
+  }
+
+  /**
+   * Scrolls toward a vertically defined region.
+   * - 'nearest' will only scroll the minimum amount to bring the region into
+   *   view, and do nothing if it's already showing.
+   * - 'center' will attempt to center the region in the viewport.
+   * - 'onDone' is called when the scrolling is done or cancelled. A newer
+   *   request or user scroll input cancels an existing scroll
+   */
+  public scrollSpanIntoView(request: SpanScrollRequest): void {
+    // Install the replacement before telling the replaced request it was
+    // cancelled, so a callback that requests again supersedes it in turn.
+    const { spanScrollRequest: replaced } = this;
+    this.spanScrollRequest = request;
+    // Read the current position during render even if no scroll event fired.
+    this.scrollDirty = true;
+    queueRender(this.computeRenderRangeAndEmit);
+    replaced?.onDone('cancelled');
+  }
+
+  // Scroll toward the pending span's aligned position, or settle once it is
+  // there (or can get no closer) and canSettle says this render is final.
+  private advanceSpanScroll(canSettle: boolean): void {
+    const request = this.spanScrollRequest;
+    if (request == null) {
+      return;
+    }
+    const span = request.resolveSpan();
+    if (span == null) {
+      this.finishSpanScroll('cancelled');
+      return;
+    }
+    const scrollTop = this.getScrollTop();
+    const viewportBottom = scrollTop + this.getHeight();
+    const spanBottom = span.top + span.height;
+    // A span that covers the whole viewport counts as in view for 'nearest'.
+    let top = scrollTop;
+    if (request.align === 'start') {
+      top = span.top;
+    } else if (request.align === 'end') {
+      top = spanBottom - this.getHeight();
+    } else if (request.align === 'center') {
+      top = span.top - (this.getHeight() - span.height) / 2;
+    } else if (span.top < scrollTop && spanBottom < viewportBottom) {
+      top = span.top;
+    } else if (span.top > scrollTop && spanBottom > viewportBottom) {
+      top = spanBottom - this.getHeight();
+    }
+    if (Math.abs(top - scrollTop) >= 1) {
+      this.writeScrollTop({ top, behavior: 'instant' });
+      if (Math.abs(this.getScrollTop() - scrollTop) >= 1) {
+        return;
+      }
+    }
+    if (canSettle) {
+      this.finishSpanScroll('settled');
+    }
+  }
+
+  private handleUserScrollInput = (event: Event): void => {
+    if (isUserScrollInput(event)) {
+      this.cancelScroll();
+    }
+  };
+
+  // Drop the pending span scroll, reporting its request as cancelled. With
+  // onDone, only while that request is still the pending one.
+  public cancelScroll(onDone?: (result: ScrollRequestResult) => void): void {
+    if (onDone != null && this.spanScrollRequest?.onDone !== onDone) {
+      return;
+    }
+    this.finishSpanScroll('cancelled');
+  }
+
+  private finishSpanScroll(result: ScrollRequestResult): void {
+    const { spanScrollRequest } = this;
+    if (spanScrollRequest == null) {
+      return;
+    }
+    this.spanScrollRequest = undefined;
+    const { onDone } = spanScrollRequest;
+    onDone(result);
+  }
+
+  private clampScrollTop(scrollTop: number): number {
+    return Math.max(
       0,
       Math.min(scrollTop, this.getScrollHeight() - this.getHeight())
     );
-    this.scrollTop = scrollTop;
-    return scrollTop;
   }
 
   private getScrollHeight() {
@@ -633,12 +923,12 @@ export class Virtualizer {
       if (this.root instanceof Document) {
         return globalThis.innerHeight;
       }
-      return this.root.getBoundingClientRect().height;
+      return this.root.clientHeight;
     })();
     return this.height;
   }
 
-  private markDOMDirty() {
+  markDOMDirty(): void {
     this.scrollDirty = true;
     this.scrollHeightDirty = true;
     this.heightDirty = true;
@@ -651,13 +941,63 @@ export class Virtualizer {
   }
 }
 
-// This function is like a generalized getBoundingClientRect for it's relative
-// scroll container
-function getRelativeBoundingTop(
+// Read the viewport once per anchor scan. Document scrolling already uses
+// viewport coordinates, so its origin is zero and its scale is one.
+function getScrollportTop(
+  container: HTMLElement | undefined,
+  zoom: number
+): number {
+  return container == null
+    ? 0
+    : container.getBoundingClientRect().top + container.clientTop * zoom;
+}
+
+function getRelativeOffset(
   element: HTMLElement,
-  scrollContainer: HTMLElement | undefined
-) {
-  const rect = element.getBoundingClientRect();
-  const scrollContainerTop = scrollContainer?.getBoundingClientRect().top ?? 0;
-  return rect.top - scrollContainerTop;
+  container: HTMLElement | undefined,
+  zoom: number,
+  rectScale: number,
+  edge: 'top' | 'bottom' = 'top'
+): number {
+  return (
+    (element.getBoundingClientRect()[edge] * rectScale -
+      rectOrigin(getScrollportTop(container, zoom), rectScale)) /
+    zoom
+  );
+}
+
+// Legacy WebKit subtracts the document scroll after unzooming rectangles.
+// Undo that translation before scaling a file relative to its scrollport.
+function rectOrigin(portTop: number, scale: number): number {
+  return scale !== 1 && isSafari()
+    ? portTop + window.scrollY * (1 - scale)
+    : portTop;
+}
+
+// Without currentCSSZoom only the zoom below the scroll root matters.
+function legacyFileZoom(
+  file: HTMLElement,
+  root: HTMLElement | undefined,
+  ancestorZooms?: Map<Element, number>
+): number {
+  let scale = 1;
+  let node: Element | null = file;
+  while (node != null && node !== root) {
+    let zoom = ancestorZooms?.get(node);
+    if (zoom == null) {
+      zoom = Number(getComputedStyle(node).zoom);
+      if (node !== file) {
+        ancestorZooms?.set(node, zoom);
+      }
+    }
+    if (zoom > 0) scale *= zoom;
+    const parent: Node | null = node.assignedSlot ?? node.parentNode;
+    node =
+      parent instanceof ShadowRoot
+        ? parent.host
+        : parent instanceof Element
+          ? parent
+          : null;
+  }
+  return scale;
 }

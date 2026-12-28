@@ -31,14 +31,14 @@ If a unit test can prove behavior, write a unit test instead.
 
 ## Commands
 
-From repo root:
+From anywhere in the repo:
 
 ```bash
-bun ws trees test
-bun ws trees test:e2e
+moonx trees:test
+moonx trees:test-e2e
 ```
 
-`test:e2e` automatically:
+`trees:test-e2e` automatically:
 
 1. builds `packages/trees/dist`
 2. installs Chromium binary if missing

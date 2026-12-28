@@ -13,6 +13,14 @@ import {
   ITEM_CUSTOMIZATION_DEMO_WORKLOAD_NAME,
 } from '../_lib/itemCustomizationDemoData';
 import { loadWorkloadDataPayload } from '../_lib/workloadLoader';
+import { pageMetadata } from '@/lib/page-metadata';
+
+export const metadata = pageMetadata({
+  title: 'Git status demo — Pierre Trees',
+  description:
+    'Git status decoration in @pierre/trees: modified, added, deleted, renamed, untracked, and ignored badges, with change state rolled up onto parent folders.',
+  path: '/trees-dev/git-status',
+});
 
 const GIT_STATUS_VIEWPORT_HEIGHT = 280;
 
@@ -25,9 +33,7 @@ export default async function TreesDevGitStatusPage() {
   const defaultGitStatusPreset = getTreesDevGitStatusPreset(
     ITEM_CUSTOMIZATION_DEMO_DEFAULTS.gitStatusPresetId
   );
-  const preparedInput = workloadData.pathsArePresorted
-    ? createPresortedPreparedInput(workloadData.paths)
-    : undefined;
+  const preparedInput = createPresortedPreparedInput(workloadData.paths);
   const sharedOptions: Omit<
     FileTreePathOptions,
     'gitStatus' | 'id' | 'preparedInput'
@@ -40,6 +46,7 @@ export default async function TreesDevGitStatusPage() {
 
   const payload = preloadFileTree({
     ...sharedOptions,
+    paths: undefined,
     gitStatus: defaultGitStatusPreset.entries,
     id: 'trees-git-status',
     preparedInput,
@@ -49,7 +56,6 @@ export default async function TreesDevGitStatusPage() {
     <GitStatusDemoClient
       containerHtml={serializeFileTreeSsrPayload(payload, 'dom')}
       fileCountLabel={workloadData.selectedWorkload.fileCountLabel}
-      pathsArePresorted={workloadData.pathsArePresorted}
       sharedOptions={sharedOptions}
     />
   );

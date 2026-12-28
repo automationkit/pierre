@@ -2,7 +2,6 @@
 
 import type { ReactNode } from 'react';
 
-import type { FileDiffOptions } from '../components/FileDiff';
 import type { UnresolvedFile as UnresolvedFileClass } from '../components/UnresolvedFile';
 import { DIFFS_TAG_NAME } from '../constants';
 import type { UnresolvedFileHunksRendererOptions } from '../renderers/UnresolvedFileHunksRenderer';
@@ -14,6 +13,7 @@ import type {
 } from '../types';
 import { type MergeConflictDiffAction } from '../utils/parseMergeConflictDiffFromFile';
 import type { FileDiffProps } from './FileDiff';
+import type { FileDiffOptions } from './types';
 import { renderDiffChildren } from './utils/renderDiffChildren';
 import { templateRender } from './utils/templateRender';
 import { useUnresolvedFileInstance } from './utils/useUnresolvedFileInstance';
@@ -35,7 +35,7 @@ export type MergeConflictActionsTypeOption =
 export interface UnresolvedFileReactOptions<LAnnotation>
   extends
     Omit<
-      FileDiffOptions<LAnnotation>,
+      FileDiffOptions<LAnnotation, undefined>,
       'hunkSeparators' | 'diffStyle' | 'onMergeConflictAction' | 'onPostRender'
     >,
     UnresolvedFileHunksRendererOptions {
@@ -49,8 +49,14 @@ export interface UnresolvedFileReactOptions<LAnnotation>
 }
 
 export interface UnresolvedFileProps<LAnnotation> extends Omit<
-  FileDiffProps<LAnnotation>,
-  'fileDiff' | 'options'
+  FileDiffProps<LAnnotation, undefined>,
+  | 'fileDiff'
+  | 'options'
+  | 'edit'
+  | 'renderSearchPanel'
+  | 'editorOptions'
+  | 'onEditChange'
+  | 'onEditComplete'
 > {
   file: FileContents;
   options?: UnresolvedFileReactOptions<LAnnotation>;
@@ -72,31 +78,39 @@ export function UnresolvedFile<LAnnotation = undefined>({
   renderAnnotation,
   renderCustomHeader,
   renderHeaderPrefix,
+  renderHeaderFilenameSuffix,
   renderHeaderMetadata,
   renderGutterUtility,
   renderMergeConflictUtility,
   disableWorkerPool = false,
 }: UnresolvedFileProps<LAnnotation>): React.JSX.Element {
-  const { ref, getHoveredLine, fileDiff, actions, getInstance } =
-    useUnresolvedFileInstance({
-      file,
-      options,
-      lineAnnotations,
-      selectedLines,
-      prerenderedHTML,
-      hasConflictUtility: renderMergeConflictUtility != null,
-      hasGutterRenderUtility: renderGutterUtility != null,
-      hasCustomHeader: renderCustomHeader != null,
-      disableWorkerPool,
-    });
+  const {
+    ref,
+    getHoveredLine,
+    fileDiff,
+    actions,
+    getInstance,
+    lineAnnotations: renderedAnnotations,
+  } = useUnresolvedFileInstance({
+    file,
+    options,
+    lineAnnotations,
+    selectedLines,
+    prerenderedHTML,
+    hasConflictUtility: renderMergeConflictUtility != null,
+    hasGutterRenderUtility: renderGutterUtility != null,
+    hasCustomHeader: renderCustomHeader != null,
+    disableWorkerPool,
+  });
   const children = renderDiffChildren({
     fileDiff,
     renderCustomHeader,
     renderHeaderPrefix,
+    renderHeaderFilenameSuffix,
     renderHeaderMetadata,
     renderAnnotation,
     renderGutterUtility,
-    lineAnnotations,
+    lineAnnotations: renderedAnnotations,
     getHoveredLine,
     actions,
     renderMergeConflictUtility,

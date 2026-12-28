@@ -1,4 +1,5 @@
 import {
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
@@ -6,8 +7,17 @@ import {
   useRef,
 } from 'react';
 
-import { File, type FileOptions } from '../../components/File';
+import {
+  File,
+  type FileEditChangeHandler,
+  type FileEditCompleteEvent,
+  type FileEditCompleteHandler,
+  type FileOptions,
+  type FileRenderInput,
+} from '../../components/File';
 import { VirtualizedFile } from '../../components/VirtualizedFile';
+import { EMPTY_LINE_ANNOTATIONS } from '../../constants';
+import type { Editor, EditorChangeEvent, EditorOptions } from '../../edit';
 import type { GetHoveredLineResult } from '../../managers/InteractionManager';
 import type {
   FileContents,
@@ -15,18 +25,37 @@ import type {
   SelectedLineRange,
   VirtualFileMetrics,
 } from '../../types';
+import { areFileTargetsEqual } from '../../utils/areFileTargetsEqual';
 import { areOptionsEqual } from '../../utils/areOptionsEqual';
+import { getLineAnnotationName } from '../../utils/getLineAnnotationName';
 import { noopRender } from '../constants';
+import { useCreateEditor } from '../EditContext';
 import { useVirtualizer } from '../Virtualizer';
 import { WorkerPoolContext } from '../WorkerPoolContext';
+import { useEditorAttach } from './useEditorAttach';
+import { useForceUpdate } from './useForceUpdate';
+import { useNextRenderData } from './useNextRenderData';
 import { useStableCallback } from './useStableCallback';
 
-const useIsometricEffect =
+const useIsomorphicLayoutEffect =
   typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
-interface UseFileInstanceProps<LAnnotation> {
+interface AcceptedCompletion<LAnnotation> {
+  file: {
+    installed: FileContents;
+    stale: FileContents;
+  } | null;
+  annotations: {
+    installed: LineAnnotation<LAnnotation>[] | undefined;
+    stale: LineAnnotation<LAnnotation>[];
+  } | null;
+}
+
+interface UseFileInstanceProps<LAnnotation, Caret> {
   file: FileContents;
-  options: FileOptions<LAnnotation> | undefined;
+  options: FileOptions<LAnnotation, Caret> | undefined;
+  editorOptions: EditorOptions<'file', LAnnotation, Caret> | undefined;
+  editStateKey: string | undefined;
   lineAnnotations: LineAnnotation<LAnnotation>[] | undefined;
   selectedLines: SelectedLineRange | null | undefined;
   prerenderedHTML: string | undefined;
@@ -34,16 +63,24 @@ interface UseFileInstanceProps<LAnnotation> {
   hasGutterRenderUtility: boolean;
   hasCustomHeader: boolean;
   disableWorkerPool: boolean;
+  edit: boolean;
+  onEditChange?: FileEditChangeHandler<LAnnotation, Caret>;
+  onEditComplete?: FileEditCompleteHandler<LAnnotation, Caret>;
 }
 
-interface UseFileInstanceReturn {
+interface UseFileInstanceReturn<LAnnotation> {
+  file: FileContents;
+  lineAnnotations: LineAnnotation<LAnnotation>[];
   ref(node: HTMLElement | null): void;
   getHoveredLine(): GetHoveredLineResult<'file'> | undefined;
+  getAnnotationSlotName(annotation: LineAnnotation<LAnnotation>): string;
 }
 
-export function useFileInstance<LAnnotation>({
+export function useFileInstance<LAnnotation, Caret>({
   file,
   options,
+  editorOptions,
+  editStateKey,
   lineAnnotations,
   selectedLines,
   prerenderedHTML,
@@ -51,13 +88,60 @@ export function useFileInstance<LAnnotation>({
   hasGutterRenderUtility,
   hasCustomHeader,
   disableWorkerPool,
-}: UseFileInstanceProps<LAnnotation>): UseFileInstanceReturn {
+  edit,
+  onEditChange: _onEditChange,
+  onEditComplete: _onEditComplete,
+}: UseFileInstanceProps<
+  LAnnotation,
+  Caret
+>): UseFileInstanceReturn<LAnnotation> {
   const simpleVirtualizer = useVirtualizer();
   const controlledSelection = selectedLines !== undefined;
   const poolManager = useContext(WorkerPoolContext);
+  const createEditor = useCreateEditor<LAnnotation, Caret>();
+  const handleOnEditChange = useStableCallback(
+    (event: EditorChangeEvent<'file', LAnnotation, Caret>) =>
+      _onEditChange?.(event)
+  );
+  const onEditChange = _onEditChange != null ? handleOnEditChange : undefined;
+  // When an edit is accepted, the instance switches to the edited file right
+  // away, but the file and lineAnnotations props keep their pre-edit values
+  // until the parent passes new ones. This keeps the accepted values so the
+  // renders in between don't show the pre-edit file again.
+  const acceptedCache = useRef<AcceptedCompletion<LAnnotation> | null>(null);
+  const handleOnEditComplete = useStableCallback(
+    (event: FileEditCompleteEvent<LAnnotation, Caret>) => {
+      const decision = _onEditComplete?.(event) ?? 'reject';
+      if (decision === 'accept') {
+        acceptedCache.current = {
+          file: { installed: event.file, stale: event.originalFile },
+          annotations: {
+            installed: event.lineAnnotations,
+            stale: event.originalLineAnnotations,
+          },
+        };
+      }
+      return decision;
+    }
+  );
+  const onEditComplete =
+    _onEditComplete != null ? handleOnEditComplete : undefined;
   const instanceRef = useRef<
-    File<LAnnotation> | VirtualizedFile<LAnnotation> | null
+    File<LAnnotation, Caret> | VirtualizedFile<LAnnotation, Caret> | null
   >(null);
+  const forceUpdate = useForceUpdate();
+  const accepted = useAcceptedValues(acceptedCache, file, lineAnnotations);
+  const renderData = useNextRenderData(instanceRef, accepted) ?? {
+    file,
+    lineAnnotations: lineAnnotations ?? EMPTY_LINE_ANNOTATIONS,
+  };
+  const editorAttach = useEditorAttach<LAnnotation, Caret>();
+  const getEditor = useStableCallback(() => {
+    if (createEditor == null) {
+      throw new Error('File: EditContext is not attached');
+    }
+    return createEditor('file', editorOptions ?? {}, editStateKey);
+  });
   const ref = useStableCallback((node: HTMLElement | null) => {
     if (node != null) {
       if (instanceRef.current != null) {
@@ -71,12 +155,14 @@ export function useFileInstance<LAnnotation>({
             controlledSelection,
             hasCustomHeader,
             hasGutterRenderUtility,
+            onEditChange,
+            onEditComplete,
             options,
           }),
           simpleVirtualizer,
           metrics,
           !disableWorkerPool ? poolManager : undefined,
-          true
+          forceUpdate
         );
       } else {
         instanceRef.current = new File(
@@ -84,10 +170,12 @@ export function useFileInstance<LAnnotation>({
             controlledSelection,
             hasCustomHeader,
             hasGutterRenderUtility,
+            onEditChange,
+            onEditComplete,
             options,
           }),
           !disableWorkerPool ? poolManager : undefined,
-          true
+          forceUpdate
         );
       }
       void instanceRef.current.hydrate({
@@ -102,25 +190,50 @@ export function useFileInstance<LAnnotation>({
       }
       instanceRef.current.cleanUp();
       instanceRef.current = null;
+      editorAttach.forget();
     }
   });
 
-  useIsometricEffect(() => {
-    if (instanceRef.current == null) return;
+  useIsomorphicLayoutEffect(() => {
+    const { current: instance } = instanceRef;
+    if (instance == null) return;
     const newOptions = mergeFileOptions({
       controlledSelection,
       hasCustomHeader,
       hasGutterRenderUtility,
+      onEditChange,
+      onEditComplete,
       options,
     });
-    const forceRender = !areOptionsEqual(
-      instanceRef.current.options,
-      newOptions
+    const forceRender = !areOptionsEqual(instance.options, newOptions);
+    instance.setOptions(newOptions);
+    // Detach the editor before rendering when editing turns off
+    if (!edit) {
+      editorAttach.detach();
+    }
+    const resolved = resolveAcceptedValues(
+      file,
+      lineAnnotations,
+      acceptedCache
     );
-    instanceRef.current.setOptions(newOptions);
-    void instanceRef.current.render({ file, lineAnnotations, forceRender });
+    void instance.render({
+      file: resolved.file,
+      lineAnnotations: resolved.lineAnnotations,
+      forceRender,
+    });
     if (selectedLines !== undefined) {
-      instanceRef.current.setSelectedLines(selectedLines);
+      instance.setSelectedLines(selectedLines);
+    }
+    // Attach the editor after rendering when editing turns on, once a pool
+    // highlight still in flight has rendered. The editor can show content
+    // that is still highlighting, so render the children again from the edit
+    // session.
+    if (edit) {
+      editorAttach.attachWhenReady(
+        instance,
+        () => applyEdit(instance, getEditor),
+        forceUpdate
+      );
     }
   });
 
@@ -129,25 +242,91 @@ export function useFileInstance<LAnnotation>({
     | undefined => {
     return instanceRef.current?.getHoveredLine();
   }, []);
-  return { ref, getHoveredLine };
+  const getAnnotationSlotName = useCallback(
+    (annotation: LineAnnotation<LAnnotation>): string =>
+      instanceRef.current?.getAnnotationSlotName(annotation) ??
+      getLineAnnotationName(annotation),
+    []
+  );
+  return { ...renderData, ref, getHoveredLine, getAnnotationSlotName };
 }
 
-interface MergeFileOptionsProps<LAnnotation> {
-  options: FileOptions<LAnnotation> | undefined;
+// Read the accepted values on every render. Entries are only removed in the
+// effect, by resolveAcceptedValues. The cache changes without new props, so
+// this must not be memoized.
+function useAcceptedValues<LAnnotation>(
+  acceptedCache: RefObject<AcceptedCompletion<LAnnotation> | null>,
+  file: FileContents,
+  lineAnnotations: LineAnnotation<LAnnotation>[] | undefined
+): FileRenderInput<LAnnotation> {
+  'use no memo';
+  // oxlint-disable-next-line react/refs -- the cache changes without new props
+  return getAcceptedValues(file, lineAnnotations, acceptedCache.current);
+}
+
+// Use the accepted values for props that still hold their pre-edit values.
+function getAcceptedValues<LAnnotation>(
+  file: FileContents,
+  lineAnnotations: LineAnnotation<LAnnotation>[] | undefined,
+  accepted: AcceptedCompletion<LAnnotation> | null
+): FileRenderInput<LAnnotation> {
+  return {
+    file:
+      accepted?.file != null && areFileTargetsEqual(file, accepted.file.stale)
+        ? accepted.file.installed
+        : file,
+    lineAnnotations:
+      accepted?.annotations != null &&
+      lineAnnotations === accepted.annotations.stale
+        ? accepted.annotations.installed
+        : lineAnnotations,
+  };
+}
+
+// Return the accepted values, and drop each one once its prop no longer holds
+// the pre-edit value. The cache is cleared once both are dropped.
+function resolveAcceptedValues<LAnnotation>(
+  file: FileContents,
+  lineAnnotations: LineAnnotation<LAnnotation>[] | undefined,
+  acceptedCache: RefObject<AcceptedCompletion<LAnnotation> | null>
+): FileRenderInput<LAnnotation> {
+  const { current: accepted } = acceptedCache;
+  const resolved = getAcceptedValues(file, lineAnnotations, accepted);
+  if (accepted == null) {
+    return resolved;
+  }
+  if (
+    accepted.file != null &&
+    !areFileTargetsEqual(file, accepted.file.stale)
+  ) {
+    accepted.file = null;
+  }
+  if (lineAnnotations !== accepted.annotations?.stale) {
+    accepted.annotations = null;
+  }
+  if (accepted.file == null && accepted.annotations == null) {
+    acceptedCache.current = null;
+  }
+  return resolved;
+}
+
+interface MergeFileOptionsProps<LAnnotation, Caret> {
+  options: FileOptions<LAnnotation, Caret> | undefined;
   controlledSelection: boolean;
   hasGutterRenderUtility: boolean;
   hasCustomHeader: boolean;
+  onEditChange: FileEditChangeHandler<LAnnotation, Caret> | undefined;
+  onEditComplete: FileEditCompleteHandler<LAnnotation, Caret> | undefined;
 }
 
-function mergeFileOptions<LAnnotation>({
+function mergeFileOptions<LAnnotation, Caret>({
   options,
   controlledSelection,
   hasCustomHeader,
   hasGutterRenderUtility,
-}: MergeFileOptionsProps<LAnnotation>): FileOptions<LAnnotation> | undefined {
-  if (!controlledSelection && !hasGutterRenderUtility && !hasCustomHeader) {
-    return options;
-  }
+  onEditChange,
+  onEditComplete,
+}: MergeFileOptionsProps<LAnnotation, Caret>): FileOptions<LAnnotation, Caret> {
   return {
     ...options,
     controlledSelection,
@@ -157,5 +336,21 @@ function mergeFileOptions<LAnnotation>({
     renderGutterUtility: hasGutterRenderUtility
       ? noopRender
       : options?.renderGutterUtility,
+    onEditChange,
+    onEditComplete,
   };
+}
+
+// Attach an editor to the instance, cleaning the editor up if attaching throws.
+function applyEdit<LAnnotation, Caret>(
+  instance: File<LAnnotation, Caret>,
+  getEditor: () => Editor<'file', LAnnotation, Caret>
+): () => void {
+  const editor = getEditor();
+  try {
+    return editor.edit(instance);
+  } catch (error) {
+    editor.cleanUp();
+    throw error;
+  }
 }

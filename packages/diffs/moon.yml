@@ -1,0 +1,96 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: 'typescript'
+layer: 'library'
+tags: ['tsdown', 'publishable']
+
+tasks:
+  # Give each worker its own DOM globals and reuse the highlighter imports
+  # across files. Tests within a worker still run serially. Leave room on
+  # the 8-core runner for the browser suites and the other packages.
+  test:
+    args: '--parallel=6 --no-isolate --timeout 15000'
+    # Only Playwright runs .pw.ts files. Keep fixtures in both cache keys.
+    inputs:
+      - '**/*'
+      - '!node_modules/**'
+      - '!dist/**'
+      - '!**/*.tsbuildinfo'
+      - '!test/e2e/**/*.pw.ts'
+      - '!test/e2e/playwright.config.ts'
+      - '!test/e2e/vite.config.ts'
+
+  # Only benchmarks without build dependencies can use 'always'. For the
+  # others, use moonx <target> --ignore-ci-checks in a CI-marked shell.
+  benchmark-parse-merge-conflict:
+    command: 'bun scripts/benchmarkParseMergeConflictDiffFromFile.ts'
+    options:
+      cache: false
+      runInCI: 'always'
+
+  benchmark-editor-piece-table:
+    command: 'bun scripts/benchmarkEditorPieceTable.ts'
+    options:
+      cache: false
+      runInCI: 'always'
+
+  benchmark-editor-tokenizer:
+    command: 'bun scripts/benchmarkEditorTokenizer.ts'
+    options:
+      cache: false
+      runInCI: 'always'
+
+  benchmark-code-view-search:
+    command: 'bun scripts/benchmarkCodeViewSearch.ts'
+    deps:
+      - '^:build'
+    options:
+      cache: false
+      runInCI: 'skip'
+
+  # Rendering pipeline timings in jsdom: first paint, scroll windows, hunk
+  # expansion, annotation changes, editor edits and CodeView scrolling.
+  benchmark-render:
+    command: 'bun scripts/benchmarkRender.ts'
+    options:
+      cache: false
+      runInCI: 'always'
+
+  # The render benchmark's cases in real Chromium, on the built library: the
+  # Vite fixture server serves test/e2e/fixtures/benchmark.html and Playwright
+  # drives it. `--root` points it at another copy of the package to compare.
+  benchmark-browser:
+    command: 'bun scripts/benchmarkBrowser.ts'
+    deps:
+      - 'build'
+    options:
+      cache: false
+      runInCI: 'skip'
+
+  # Browser E2E for shadow-DOM rendering and contentEditable edit mode, which
+  # the jsdom unit suite cannot exercise. Mirrors the trees E2E setup: a Vite
+  # fixture server serves the built dist and Playwright drives real Chromium.
+  test-e2e:
+    command: 'bash ../../scripts/run-playwright.sh'
+    deps:
+      - 'build'
+    inputs:
+      - 'src/**/*'
+      - 'test/e2e/**/*'
+      - '/scripts/run-playwright.sh'
+      - '/scripts/load-worktree-env.mjs'
+      - '$PIERRE_PLAYWRIGHT_IMAGE'
+      - '$PIERRE_PLAYWRIGHT_SHARD'
+    options:
+      envFile: '/.env.worktree'
+
+  # Standalone fixture server for manual runs and profiling.
+  test-e2e-server:
+    script:
+      'DIFFS_E2E_PORT=${DIFFS_E2E_PORT:-$(( ${PIERRE_PORT_OFFSET:-0} + 4175 ))}
+      vite --config test/e2e/vite.config.ts'
+    options:
+      cache: false
+      persistent: true
+      runInCI: 'always'
+      envFile: '/.env.worktree'

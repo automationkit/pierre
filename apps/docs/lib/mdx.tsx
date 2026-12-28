@@ -1,5 +1,5 @@
 import { MultiFileDiff } from '@pierre/diffs/react';
-import { preloadFile, type PreloadFileOptions } from '@pierre/diffs/ssr';
+import type { PreloadFileOptions } from '@pierre/diffs/ssr';
 import {
   IconArrowRight,
   IconBulbFill,
@@ -14,8 +14,11 @@ import { join } from 'node:path';
 import type { ComponentPropsWithoutRef } from 'react';
 import remarkGfm from 'remark-gfm';
 
+import { KeyboardShortcuts } from '../app/(diffs)/_edit/KeyboardShortcuts';
 import { CustomHunkSeparators } from '../app/(diffs)/_examples/CustomHunkSeparators/CustomHunkSeparators';
 import { CodeViewExampleTabs } from '../app/(diffs)/docs/CodeView/ExampleTabs';
+import { EditComponentTabs } from '../app/(diffs)/docs/Edit/ComponentTabs';
+import { EditWorkerPoolTabs } from '../app/(diffs)/docs/Edit/WorkerPoolTabs';
 import { PackageManagerTabs } from '../app/(diffs)/docs/Installation/PackageManagerTabs';
 import { CodeToggle } from '../app/(diffs)/docs/Overview/CodeToggle';
 import {
@@ -30,7 +33,10 @@ import {
   VanillaPropTabs,
 } from '../app/(diffs)/docs/VanillaAPI/ComponentTabs';
 import { OverviewFileTree } from '../app/(trees)/docs/Overview/OverviewFileTree';
+import { BetaBadge } from '../components/BetaBadge';
 import { DocsCodeExample } from '../components/docs/DocsCodeExample';
+import { SearchableTable } from '../components/docs/SearchableTable';
+import { preloadCodeExample } from './preloadCodeExample';
 import rehypeHierarchicalSlug from './rehype-hierarchical-slug';
 import remarkTocIgnore from './remark-toc-ignore';
 import { Button } from '@/components/ui/button';
@@ -50,9 +56,30 @@ function MdxLink(props: ComponentPropsWithoutRef<'a'>) {
   return <a target="_blank" rel="noopener noreferrer" {...props} />;
 }
 
+// Section headings whose `## ` slug should render a "Beta" badge. The badge is
+// appended after the heading text (not part of the markdown) so the slug—and
+// therefore the anchor and any child heading ids—stays unchanged.
+const BETA_DOC_HEADING_IDS = new Set(['highlights', 'edit-mode', 'words']);
+
+function MdxHeading2({
+  id,
+  children,
+  ...props
+}: ComponentPropsWithoutRef<'h2'>) {
+  return (
+    <h2 id={id} {...props}>
+      {children}
+      {id != null && BETA_DOC_HEADING_IDS.has(id) ? (
+        <BetaBadge className="ml-2 align-middle" />
+      ) : null}
+    </h2>
+  );
+}
+
 /** Default components available in all MDX content */
 const defaultComponents = {
   a: MdxLink,
+  h2: MdxHeading2,
   Link,
   Button,
   Notice,
@@ -62,7 +89,11 @@ const defaultComponents = {
   IconBulbFill,
   IconFlagFill,
   DocsCodeExample,
+  SearchableTable,
   CodeViewExampleTabs,
+  EditComponentTabs,
+  EditWorkerPoolTabs,
+  KeyboardShortcuts,
   CustomHunkSeparators,
   OverviewFileTree,
   MultiFileDiff,
@@ -110,17 +141,17 @@ export async function renderMDX({ filePath, scope = {} }: RenderMDXOptions) {
   return content;
 }
 
-// Preload every file snippet in parallel via `preloadFile` and expose each
+// Preload every file snippet in parallel via `preloadCodeExample` and expose each
 // preloaded result to the MDX scope under its original export key. Authors can
 // then use `<DocsCodeExample {...foo} />` inside MDX, where `foo` is the name
 // of the exported `PreloadFileOptions` constant in a sibling `constants.ts`.
-export async function renderMDXWithPreloadedFiles(
+export async function renderMDXWithPreloadedFiles<LAnnotation>(
   filePath: string,
-  files: Readonly<Record<string, PreloadFileOptions<unknown>>>
+  files: Readonly<Record<string, PreloadFileOptions<LAnnotation, undefined>>>
 ) {
   const entries = Object.entries(files);
   const results = await Promise.all(
-    entries.map(([, opts]) => preloadFile(opts))
+    entries.map(([, opts]) => preloadCodeExample(opts))
   );
   const scope: Record<string, unknown> = {};
   for (let i = 0; i < entries.length; i++) {

@@ -7,11 +7,11 @@ import { useTheme } from '@/components/theme-provider';
 type ToasterProps = React.ComponentProps<typeof Sonner>;
 
 const Toaster = ({ ...props }: ToasterProps) => {
-  const { theme = 'system' } = useTheme();
+  const { colorMode = 'system' } = useTheme();
 
   return (
     <Sonner
-      theme={theme as ToasterProps['theme']}
+      theme={colorMode}
       className="toaster group"
       toastOptions={{
         classNames: {

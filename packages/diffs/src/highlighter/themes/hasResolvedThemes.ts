@@ -1,11 +1,10 @@
-import type { DiffsThemeNames } from '../../types';
-import { ResolvedThemes } from './constants';
+import type { DiffsThemeNames, HighlighterTypes } from '../../types';
+import { resolveHighlighterType } from '../highlighterType';
+import { createDiffsThemeResolver } from './themeResolver';
 
-export function hasResolvedThemes(themeNames: DiffsThemeNames[]): boolean {
-  for (const themeName of themeNames) {
-    if (!ResolvedThemes.has(themeName)) {
-      return false;
-    }
-  }
-  return true;
+export function hasResolvedThemes(
+  themeNames: DiffsThemeNames[],
+  backend: HighlighterTypes = resolveHighlighterType()
+): boolean {
+  return createDiffsThemeResolver(backend).hasResolvedThemes(themeNames);
 }

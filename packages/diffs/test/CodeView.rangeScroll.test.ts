@@ -1,143 +1,38 @@
-import { describe, expect, test } from 'bun:test';
-import { JSDOM } from 'jsdom';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 
 import { CodeView } from '../src/components/CodeView';
 import {
   DEFAULT_CODE_VIEW_FILE_METRICS,
   DEFAULT_CODE_VIEW_LAYOUT,
 } from '../src/constants';
-import type { CodeViewItem, FileContents } from '../src/types';
+import {
+  disposeHighlighter,
+  getSharedHighlighter,
+} from '../src/highlighter/shared_highlighter';
+import type { CodeViewItem } from '../src/types';
 import { parseDiffFromFile } from '../src/utils/parseDiffFromFile';
+import {
+  createRoot,
+  dispatchScroll,
+  installDom,
+  makeFileItem,
+  preloadTestHighlighter,
+  renderItems,
+  wait,
+} from './domHarness';
+
+beforeAll(preloadTestHighlighter);
 
 const ROOT_HEIGHT = 800;
 const ROOT_WIDTH = 1000;
 
-function installDom() {
-  const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
-    url: 'http://localhost',
+beforeAll(async () => {
+  await getSharedHighlighter({
+    themes: ['pierre-dark', 'pierre-light'],
+    langs: ['typescript'],
   });
-  const originalValues = {
-    cancelAnimationFrame: Reflect.get(globalThis, 'cancelAnimationFrame'),
-    document: Reflect.get(globalThis, 'document'),
-    DocumentFragment: Reflect.get(globalThis, 'DocumentFragment'),
-    Element: Reflect.get(globalThis, 'Element'),
-    HTMLDivElement: Reflect.get(globalThis, 'HTMLDivElement'),
-    HTMLElement: Reflect.get(globalThis, 'HTMLElement'),
-    HTMLPreElement: Reflect.get(globalThis, 'HTMLPreElement'),
-    Node: Reflect.get(globalThis, 'Node'),
-    requestAnimationFrame: Reflect.get(globalThis, 'requestAnimationFrame'),
-    ResizeObserver: Reflect.get(globalThis, 'ResizeObserver'),
-    SVGElement: Reflect.get(globalThis, 'SVGElement'),
-    window: Reflect.get(globalThis, 'window'),
-  };
-
-  class MockResizeObserver {
-    observe(_target: Element): void {}
-    unobserve(_target: Element): void {}
-    disconnect(): void {}
-  }
-
-  let nextFrameId = 0;
-  const frames = new Map<number, ReturnType<typeof setTimeout>>();
-
-  Object.assign(globalThis, {
-    cancelAnimationFrame: ((id: number) => {
-      const timeout = frames.get(id);
-      if (timeout != null) {
-        clearTimeout(timeout);
-        frames.delete(id);
-      }
-    }) as typeof cancelAnimationFrame,
-    document: dom.window.document,
-    DocumentFragment: dom.window.DocumentFragment,
-    Element: dom.window.Element,
-    HTMLDivElement: dom.window.HTMLDivElement,
-    HTMLElement: dom.window.HTMLElement,
-    HTMLPreElement: dom.window.HTMLPreElement,
-    Node: dom.window.Node,
-    requestAnimationFrame: ((callback: FrameRequestCallback) => {
-      const id = ++nextFrameId;
-      const timeout = setTimeout(() => {
-        frames.delete(id);
-        callback(performance.now());
-      }, 0);
-      frames.set(id, timeout);
-      return id;
-    }) as typeof requestAnimationFrame,
-    ResizeObserver: MockResizeObserver,
-    SVGElement: dom.window.SVGElement,
-    window: dom.window,
-  });
-
-  return {
-    cleanup() {
-      for (const timeout of frames.values()) {
-        clearTimeout(timeout);
-      }
-      frames.clear();
-
-      for (const [key, value] of Object.entries(originalValues)) {
-        if (value === undefined) {
-          Reflect.deleteProperty(globalThis, key);
-        } else {
-          Object.assign(globalThis, { [key]: value });
-        }
-      }
-      dom.window.close();
-    },
-  };
-}
-
-function createRoot(): HTMLDivElement {
-  const root = document.createElement('div');
-  root.scrollTo = (options?: ScrollToOptions | number, y?: number) => {
-    root.scrollTop =
-      typeof options === 'number' ? (y ?? 0) : (options?.top ?? root.scrollTop);
-  };
-  Object.defineProperty(root, 'getBoundingClientRect', {
-    value: () => ({
-      bottom: ROOT_HEIGHT,
-      height: ROOT_HEIGHT,
-      left: 0,
-      right: ROOT_WIDTH,
-      top: 0,
-      width: ROOT_WIDTH,
-      x: 0,
-      y: 0,
-      toJSON() {
-        return {};
-      },
-    }),
-  });
-  document.body.appendChild(root);
-  return root;
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function dispatchScroll(root: HTMLElement): void {
-  root.dispatchEvent(new window.Event('scroll'));
-}
-
-function makeFile(name: string, lineCount: number): FileContents {
-  return {
-    name,
-    contents: Array.from(
-      { length: lineCount },
-      (_, index) => `line ${index + 1}`
-    ).join('\n'),
-  };
-}
-
-function makeFileItem(id: string, lineCount: number): CodeViewItem<undefined> {
-  return {
-    id,
-    type: 'file',
-    file: makeFile(`${id}.ts`, lineCount),
-  };
-}
+});
+afterAll(disposeHighlighter);
 
 function makeInsertedDiffItem(id: string): CodeViewItem<undefined> {
   const oldLines = Array.from(
@@ -164,13 +59,22 @@ function makeInsertedDiffItem(id: string): CodeViewItem<undefined> {
   };
 }
 
-async function renderItems(
-  viewer: CodeView,
-  items: readonly CodeViewItem[]
-): Promise<void> {
-  viewer.setItems(items);
-  viewer.render(true);
-  await wait(0);
+function makeDeletedDiffItem(id: string): CodeViewItem<undefined> {
+  const oldLines = Array.from(
+    { length: 160 },
+    (_, index) => `line ${index + 1}`
+  );
+  const newLines = oldLines.toSpliced(80, 1);
+
+  return {
+    id,
+    type: 'diff',
+    fileDiff: parseDiffFromFile(
+      { name: 'src/deleted.ts', contents: oldLines.join('\n') },
+      { name: 'src/deleted.ts', contents: newLines.join('\n') },
+      { context: 0 }
+    ),
+  };
 }
 
 function getFileLineTop(lineNumber: number): number {
@@ -185,10 +89,49 @@ function getViewportTopForLocalTop(localTop: number): number {
 }
 
 describe('CodeView range scrolling', () => {
+  test('tearing the viewer down answers a pending line scroll as cancelled', async () => {
+    const { cleanup } = installDom();
+    const viewer = new CodeView();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
+    const results: string[] = [];
+
+    try {
+      viewer.setup(root);
+      await renderItems(viewer, [makeFileItem('file:example', 120)]);
+      const instance = viewer.getRenderedItems()[0]?.instance;
+      expect(instance).toBeDefined();
+      instance?.scrollToLine(100, 'nearest', (result) => results.push(result));
+      viewer.cleanUp();
+      expect(results).toEqual(['cancelled']);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('removing the target item answers a pending line scroll as cancelled', async () => {
+    const { cleanup } = installDom();
+    const viewer = new CodeView();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
+    const results: string[] = [];
+
+    try {
+      viewer.setup(root);
+      await renderItems(viewer, [makeFileItem('file:example', 120)]);
+      const instance = viewer.getRenderedItems()[0]?.instance;
+      expect(instance).toBeDefined();
+      instance?.scrollToLine(80, 'start', (result) => results.push(result));
+      viewer.setItems([]);
+      await wait();
+      expect(results).toEqual(['cancelled']);
+    } finally {
+      cleanup();
+    }
+  });
+
   test('scrolls a single-line range to the same position as a line target', async () => {
     const { cleanup } = installDom();
     const viewer = new CodeView();
-    const root = createRoot();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
 
     try {
       viewer.setup(root);
@@ -203,6 +146,12 @@ describe('CodeView range scrolling', () => {
       });
       viewer.render(true);
       const lineScrollTop = root.scrollTop;
+
+      // Anchor the equivalence on the exact derived center position so it
+      // cannot pass vacuously with both scroll paths silently no-oping at 0.
+      const lineTop = getViewportTopForLocalTop(getFileLineTop(50));
+      const lineHeight = DEFAULT_CODE_VIEW_FILE_METRICS.lineHeight;
+      expect(lineScrollTop).toBe(lineTop - (ROOT_HEIGHT - lineHeight) / 2);
 
       viewer.scrollTo({ type: 'position', position: 0, behavior: 'instant' });
       viewer.render(true);
@@ -227,7 +176,7 @@ describe('CodeView range scrolling', () => {
   test('centers a multi-line range as a single region', async () => {
     const { cleanup } = installDom();
     const viewer = new CodeView();
-    const root = createRoot();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
 
     try {
       viewer.setup(root);
@@ -256,7 +205,7 @@ describe('CodeView range scrolling', () => {
   test('keeps nearest alignment still when the full range is visible', async () => {
     const { cleanup } = installDom();
     const viewer = new CodeView();
-    const root = createRoot();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
 
     try {
       viewer.setup(root);
@@ -283,10 +232,47 @@ describe('CodeView range scrolling', () => {
     }
   });
 
+  test('a nearest request for a visible range replaces an in-flight scroll', async () => {
+    const { cleanup } = installDom();
+    const viewer = new CodeView();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
+
+    try {
+      viewer.setup(root);
+      await renderItems(viewer, [makeFileItem('file:example', 120)]);
+
+      root.scrollTop = 500;
+      dispatchScroll(root);
+      viewer.render(true);
+
+      viewer.scrollTo({
+        type: 'range',
+        id: 'file:example',
+        range: { start: 100, end: 105 },
+        align: 'start',
+        behavior: 'instant',
+      });
+      viewer.scrollTo({
+        type: 'range',
+        id: 'file:example',
+        range: { start: 30, end: 35 },
+        align: 'nearest',
+        behavior: 'instant',
+      });
+      viewer.render(true);
+
+      expect(root.scrollTop).toBe(500);
+    } finally {
+      viewer.cleanUp();
+      await wait(0);
+      cleanup();
+    }
+  });
+
   test('moves nearest alignment when the range starts above the viewport', async () => {
     const { cleanup } = installDom();
     const viewer = new CodeView();
-    const root = createRoot();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
 
     try {
       viewer.setup(root);
@@ -318,7 +304,7 @@ describe('CodeView range scrolling', () => {
   test('falls back to start alignment when a centered range is taller than the viewport', async () => {
     const { cleanup } = installDom();
     const viewer = new CodeView();
-    const root = createRoot();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
 
     try {
       viewer.setup(root);
@@ -346,7 +332,7 @@ describe('CodeView range scrolling', () => {
   test('resolves split-view range endpoints against their requested sides', async () => {
     const { cleanup } = installDom();
     const viewer = new CodeView({ diffStyle: 'split', expandUnchanged: true });
-    const root = createRoot();
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
 
     try {
       viewer.setup(root);
@@ -376,6 +362,46 @@ describe('CodeView range scrolling', () => {
 
       expect(root.scrollTop - additionsScrollTop).toBe(
         10 * DEFAULT_CODE_VIEW_FILE_METRICS.lineHeight
+      );
+    } finally {
+      viewer.cleanUp();
+      await wait(0);
+      cleanup();
+    }
+  });
+
+  test('places a context-zero deletion between adjacent addition-side lines', async () => {
+    const { cleanup } = installDom();
+    const viewer = new CodeView({ diffStyle: 'split', expandUnchanged: true });
+    const root = createRoot({ height: ROOT_HEIGHT, width: ROOT_WIDTH });
+
+    try {
+      viewer.setup(root);
+      await renderItems(viewer, [makeDeletedDiffItem('diff:deleted')]);
+
+      viewer.scrollTo({
+        type: 'line',
+        id: 'diff:deleted',
+        lineNumber: 80,
+        side: 'additions',
+        align: 'center',
+        behavior: 'instant',
+      });
+      viewer.render(true);
+      const beforeDeletionScrollTop = root.scrollTop;
+
+      viewer.scrollTo({
+        type: 'line',
+        id: 'diff:deleted',
+        lineNumber: 81,
+        side: 'additions',
+        align: 'center',
+        behavior: 'instant',
+      });
+      viewer.render(true);
+
+      expect(root.scrollTop - beforeDeletionScrollTop).toBe(
+        2 * DEFAULT_CODE_VIEW_FILE_METRICS.lineHeight
       );
     } finally {
       viewer.cleanUp();

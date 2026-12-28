@@ -2,8 +2,9 @@ import { DEFAULT_THEMES } from '@pierre/diffs';
 import type { PreloadMultiFileDiffOptions } from '@pierre/diffs/ssr';
 
 import { CustomScrollbarCSS } from '@/components/CustomScrollbarCSS';
+import { DEFAULT_PARSE_DIFF_OPTIONS } from '@/lib/preferredDiffLib';
 
-export const SHIKI_THEMES: PreloadMultiFileDiffOptions<undefined> = {
+export const SHIKI_THEMES: PreloadMultiFileDiffOptions<undefined, undefined> = {
   oldFile: {
     name: 'main.rs',
     contents: `use std::io;
@@ -37,7 +38,8 @@ fn add(a: i32, b: i32) -> i32 {
 `,
   },
   options: {
-    diffStyle: 'split',
+    parseDiffOptions: DEFAULT_PARSE_DIFF_OPTIONS,
+    diffStyle: 'unified',
     theme: DEFAULT_THEMES,
     unsafeCSS: CustomScrollbarCSS,
     enableLineSelection: true,

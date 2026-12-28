@@ -1,8 +1,10 @@
+import { normalizeThemeColors } from '@pierre/theming/color';
+
 import { DEFAULT_THEMES } from '../constants';
 import type {
   DiffsHighlighter,
+  DiffsTheme,
   DiffsThemeNames,
-  ThemeRegistrationResolved,
   ThemesType,
 } from '../types';
 import { formatCSSVariablePrefix } from './formatCSSVariablePrefix';
@@ -13,9 +15,6 @@ interface GetHighlighterThemeStylesProps {
   prefix?: string;
 }
 
-// FIXME(amadeus): We'll probably need to
-// re-think this when it comes to removing inline
-// styles
 export function getHighlighterThemeStyles({
   theme = DEFAULT_THEMES,
   highlighter,
@@ -24,29 +23,44 @@ export function getHighlighterThemeStyles({
   let styles = '';
   if (typeof theme === 'string') {
     const themeData = highlighter.getTheme(theme);
-    styles += `color:${themeData.fg};`;
-    styles += `background-color:${themeData.bg};`;
-    styles += `${formatCSSVariablePrefix('global')}fg:${themeData.fg};`;
-    styles += `${formatCSSVariablePrefix('global')}bg:${themeData.bg};`;
-    styles += getThemeVariables(themeData, prefix);
+    const normalized = getThemeColors(themeData, highlighter);
+    styles += `color:${normalized.fg};`;
+    styles += `background-color:${normalized.bg};`;
+    styles += `${formatCSSVariablePrefix('global')}fg:${normalized.fg};`;
+    styles += `${formatCSSVariablePrefix('global')}bg:${normalized.bg};`;
+    styles += getGitVariables(themeData, prefix);
+    styles += getSearchVariables(themeData);
   } else {
     let themeData = highlighter.getTheme(theme.dark);
-    styles += `${formatCSSVariablePrefix('global')}dark:${themeData.fg};`;
-    styles += `${formatCSSVariablePrefix('global')}dark-bg:${themeData.bg};`;
-    styles += getThemeVariables(themeData, 'dark');
+    let normalized = getThemeColors(themeData, highlighter);
+    styles += `${formatCSSVariablePrefix('global')}dark:${normalized.fg};`;
+    styles += `${formatCSSVariablePrefix('global')}dark-bg:${normalized.bg};`;
+    styles += getGitVariables(themeData, 'dark');
+    styles += getSearchVariables(themeData, 'dark');
 
     themeData = highlighter.getTheme(theme.light);
-    styles += `${formatCSSVariablePrefix('global')}light:${themeData.fg};`;
-    styles += `${formatCSSVariablePrefix('global')}light-bg:${themeData.bg};`;
-    styles += getThemeVariables(themeData, 'light');
+    normalized = getThemeColors(themeData, highlighter);
+    styles += `${formatCSSVariablePrefix('global')}light:${normalized.fg};`;
+    styles += `${formatCSSVariablePrefix('global')}light-bg:${normalized.bg};`;
+    styles += getGitVariables(themeData, 'light');
+    styles += getSearchVariables(themeData, 'light');
   }
   return styles;
 }
 
-function getThemeVariables(
-  themeData: ThemeRegistrationResolved,
-  modePrefix?: string
-) {
+// cssVariables: true must use the same prefix for backgrounds and tokens.
+// Object palettes already include their configured prefix and defaults.
+function getThemeColors(theme: DiffsTheme, highlighter: DiffsHighlighter) {
+  if (highlighter.name === 'highlights' && theme.zed?.cssVariables === true) {
+    const prefix = formatCSSVariablePrefix('token');
+    return { fg: `var(${prefix}foreground)`, bg: `var(${prefix}background)` };
+  }
+  return normalizeThemeColors(theme);
+}
+
+// Keep the gitDecoration → terminal.ansi fallback; adding editorGutter colors
+// here would change diff backgrounds for existing themes.
+function getGitVariables(themeData: DiffsTheme, modePrefix?: string) {
   modePrefix = modePrefix != null ? `${modePrefix}-` : '';
   let styles = '';
   const additionGreen =
@@ -67,5 +81,31 @@ function getThemeVariables(
   if (modifiedBlue != null) {
     styles += `${formatCSSVariablePrefix('global')}${modePrefix}modified-color:${modifiedBlue};`;
   }
+  return styles;
+}
+
+// Treat each VS Code find background and foreground as a pair. Most themes
+// omit find foregrounds, and combining their backgrounds with arbitrary syntax
+// colors can produce unreadable text. Incomplete pairs use the CSS fallback pair.
+function getSearchVariables(themeData: DiffsTheme, modePrefix?: string) {
+  modePrefix = modePrefix != null ? `${modePrefix}-` : '';
+  const prefix = formatCSSVariablePrefix('global');
+  const colors = themeData.colors;
+  let styles = '';
+
+  const matchBackground = colors?.['editor.findMatchHighlightBackground'];
+  const matchForeground = colors?.['editor.findMatchHighlightForeground'];
+  if (matchBackground != null && matchForeground != null) {
+    styles += `${prefix}${modePrefix}bg-search-match-theme:${matchBackground};`;
+    styles += `${prefix}${modePrefix}fg-search-match-theme:${matchForeground};`;
+  }
+
+  const currentBackground = colors?.['editor.findMatchBackground'];
+  const currentForeground = colors?.['editor.findMatchForeground'];
+  if (currentBackground != null && currentForeground != null) {
+    styles += `${prefix}${modePrefix}bg-search-match-current-theme:${currentBackground};`;
+    styles += `${prefix}${modePrefix}fg-search-match-current-theme:${currentForeground};`;
+  }
+
   return styles;
 }

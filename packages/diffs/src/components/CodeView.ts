@@ -5,16 +5,36 @@ import {
   DEFAULT_COLLAPSED_CONTEXT_THRESHOLD,
   DEFAULT_SMOOTH_SCROLL_SETTINGS,
   DEFAULT_THEMES,
-  DIFFS_DEVELOPMENT_BUILD,
   DIFFS_TAG_NAME,
   THEME_CSS_ATTRIBUTE,
   UNSAFE_CSS_ATTRIBUTE,
 } from '../constants';
+import type { Editor, EditorOptions } from '../editor/editor';
+import { getCaretPosition } from '../editor/selection';
+import type {
+  EditCompletionDecision,
+  EditorChangeEvent,
+  EditorType,
+} from '../editor/types';
+import {
+  getHighlighterIfLoaded,
+  HighlighterDisposedError,
+  preloadHighlighter,
+} from '../highlighter/shared_highlighter';
 import type { SelectionWriteOptions } from '../managers/InteractionManager';
 import {
   dequeueRender,
   queueRender,
 } from '../managers/UniversalRenderingManager';
+import type {
+  SearchOptionDefaults,
+  SearchPanelMode,
+  SearchPanelState,
+  SearchPanelView,
+  SearchSession,
+} from '../search';
+import { CodeViewSearchManager } from '../search/CodeViewSearchManager';
+import type { SearchPanelSlot } from '../search/SearchPanelSlot';
 import type {
   CodeViewDiffItem,
   CodeViewFileItem,
@@ -26,28 +46,98 @@ import type {
   CodeViewRangeScrollTarget,
   CodeViewScrollBehavior,
   CodeViewScrollTarget,
+  DiffsThemeNames,
   HunkSeparators,
   PendingCodeViewLayoutReset,
+  ScrollRequestResult,
   SelectedLineRange,
   SelectionSide,
   SmoothScrollSettings,
+  ThemesType,
   VirtualFileMetrics,
   VirtualWindowSpecs,
 } from '../types';
+import { areManagedSnapshotsEqual } from '../utils/areManagedSnapshotsEqual';
 import { areObjectsEqual } from '../utils/areObjectsEqual';
 import { areOptionsEqual } from '../utils/areOptionsEqual';
 import { areSelectionsEqual } from '../utils/areSelectionsEqual';
 import { areThemesEqual } from '../utils/areThemesEqual';
+import { createCodeViewHeaderFooterHostElement } from '../utils/createCodeViewHeaderFooterHostElement';
 import { createWindowFromScrollPosition } from '../utils/createWindowFromScrollPosition';
+import { layoutHeight, observedLayoutSize } from '../utils/cssZoom';
+import { getCodeViewItemRenderData } from '../utils/getCodeViewItemRenderData';
+import { getThemes } from '../utils/getThemes';
 import { isStyleNode } from '../utils/isStyleNode';
+import { isUserScrollInput } from '../utils/isUserScrollInput';
+import { isFirefox } from '../utils/platform';
 import { prefersReducedMotion } from '../utils/prefersReducedMotion';
+import { resolvePreferredHighlighter } from '../utils/resolvePreferredHighlighter';
 import { roundToDevicePixel } from '../utils/roundToDevicePixel';
 import type { WorkerPoolManager } from '../worker';
-import type { FileOptions } from './File';
-import type { FileDiffOptions } from './FileDiff';
+import type { FileEditCompleteEvent, FileOptions } from './File';
+import type { FileDiffEditCompleteEvent, FileDiffOptions } from './FileDiff';
 import { VirtualizedFile } from './VirtualizedFile';
 import { VirtualizedFileDiff } from './VirtualizedFileDiff';
 import type { VirtualizerConfig } from './Virtualizer';
+
+export type CodeViewCreateEditorOptions<
+  EType extends EditorType,
+  LAnnotation,
+  Caret,
+> = Required<
+  Pick<
+    EditorOptions<EType, LAnnotation, Caret>,
+    'onChange' | 'onFocus' | 'onBlur' | 'onRender' | 'searchPanel'
+  >
+>;
+
+/**
+ * When opening search, `'focused'` keeps an open panel's scope or uses the
+ * focused editor for a new panel. If no editor has focus and the view's only item
+ * is a file, it uses that file's id. An item id scopes to an expanded edit-mode
+ * item. In all other cases, including `'all'`, search covers every item.
+ */
+export type CodeViewSearchScope = 'focused' | 'all' | { itemId: string };
+
+export interface CodeViewOpenSearchOptions {
+  /**
+   * Requested panel mode. The replace row only shows while the scope is an
+   * edit-mode item; elsewhere the request is ignored.
+   * @default 'replace'
+   */
+  mode?: SearchPanelMode;
+  /** @default 'focused' */
+  scope?: CodeViewSearchScope;
+  /** Replaces the query. Omitted, an open panel keeps its query. */
+  query?: string;
+}
+
+export interface CodeViewSearchOptions {
+  /** Render custom controls for CodeView's scoped find and replace session. */
+  renderSearchPanel?: (search: SearchSession) => SearchPanelView;
+  /**
+   * Stop binding cmd/ctrl+f and cmd/ctrl+alt+f inside the CodeView root, for
+   * apps that bind the shortcut elsewhere, e.g. on window. Escape and
+   * find-again keep working while a panel is open.
+   * @default false
+   */
+  disableShortcuts?: boolean;
+  /**
+   * How the viewport moves to a match that navigation has to bring into
+   * view. Reduced-motion preferences still force instant scrolling.
+   * @default 'instant'
+   */
+  scrollBehavior?: CodeViewScrollBehavior;
+  /**
+   * Matching options a fresh panel opens with, e.g. a user's persisted
+   * preferences. An open panel keeps whatever the user toggled.
+   */
+  defaults?: SearchOptionDefaults;
+}
+
+type CodeViewEditor<LAnnotation, Caret> =
+  | Editor<'file', LAnnotation, Caret>
+  | Editor<'file-diff', LAnnotation, Caret>;
 
 // When re-rendering content of the virtualizer, it's important that we
 // maintain a visual anchor, usually this is the first fully visible element,
@@ -61,7 +151,7 @@ interface ItemAnchor {
   viewportOffset: number;
 }
 
-interface LineAnchor {
+export interface LineAnchor {
   type: 'line';
   id: string;
   lineNumber: number;
@@ -69,9 +159,14 @@ interface LineAnchor {
   viewportOffset: number;
 }
 
-type ScrollAnchor = ItemAnchor | LineAnchor;
+export interface PositionAnchor {
+  type: 'position';
+  position: number;
+}
 
-interface LineScrollPosition {
+export type ScrollAnchor = ItemAnchor | LineAnchor | PositionAnchor;
+
+export interface LineScrollPosition {
   top: number;
   height: number;
 }
@@ -79,6 +174,20 @@ interface LineScrollPosition {
 interface StickyBounds {
   stickyTop: number;
   stickyBottom: number;
+}
+
+// Per-record state for one of the always-rendered header/footer hosts, keeping
+// its element, the callback that last populated it, and its measured height in a
+// single place instead of parallel fields on the CodeView instance.
+interface HeaderFooterHost {
+  // The mounted host element, or undefined when the callback is absent.
+  element: HTMLDivElement | undefined;
+  // The renderCodeView{Header,Footer} callback that last populated `element`, so
+  // a swapped reference can be detected and the host re-populated in place.
+  render?(): HTMLElement | undefined;
+  // Measured height, folded into the scroll-range / item-offset math. Stays 0
+  // while the host is absent (a no-op) so the math is always coherent.
+  height: number;
 }
 
 interface PagedScrollPosition {
@@ -102,69 +211,95 @@ interface AdvancedVirtualizedBaseItem {
   renderedOptionsRevision: number;
 }
 
-interface CodeViewDiffItemContext<
+// CodeView uses virtualized instances as identity keys for layout bookkeeping;
+// their editor annotation and caret metadata are not part of that contract.
+interface CodeViewVirtualizedInstanceKey {
+  readonly __id: string;
+  readonly renderType: 'virtualized';
+}
+
+export interface CodeViewDiffItemContext<
   LAnnotation,
+  Caret,
 > extends AdvancedVirtualizedBaseItem {
   type: 'diff';
   /** Latest item snapshot for this record. Controlled updates can replace it. */
   item: CodeViewDiffItem<LAnnotation>;
   /** Virtualized diff instance responsible for rendering this item. */
-  instance: VirtualizedFileDiff<LAnnotation>;
+  instance: VirtualizedFileDiff<LAnnotation, Caret>;
 }
 
 interface CodeViewFileItemContext<
   LAnnotation,
+  Caret,
 > extends AdvancedVirtualizedBaseItem {
   type: 'file';
   /** Latest item snapshot for this record. Controlled updates can replace it. */
   item: CodeViewFileItem<LAnnotation>;
   /** Virtualized file instance responsible for rendering this item. */
-  instance: VirtualizedFile<LAnnotation>;
+  instance: VirtualizedFile<LAnnotation, Caret>;
 }
 
-type CodeViewContextItem<LAnnotation> =
-  | CodeViewDiffItemContext<LAnnotation>
-  | CodeViewFileItemContext<LAnnotation>;
+export type CodeViewContextItem<LAnnotation, Caret> =
+  | CodeViewDiffItemContext<LAnnotation, Caret>
+  | CodeViewFileItemContext<LAnnotation, Caret>;
 
-export interface CodeViewRenderedDiffItem<LAnnotation> {
+export interface CodeViewRenderedDiffItem<LAnnotation, Caret> {
   id: string;
   type: 'diff';
   item: CodeViewDiffItem<LAnnotation>;
   version: number | undefined;
   element: HTMLElement;
-  instance: VirtualizedFileDiff<LAnnotation>;
+  instance: VirtualizedFileDiff<LAnnotation, Caret>;
 }
 
-export interface CodeViewRenderedFileItem<LAnnotation> {
+export interface CodeViewRenderedFileItem<LAnnotation, Caret> {
   id: string;
   type: 'file';
   item: CodeViewFileItem<LAnnotation>;
   version: number | undefined;
   element: HTMLElement;
-  instance: VirtualizedFile<LAnnotation>;
+  instance: VirtualizedFile<LAnnotation, Caret>;
 }
 
-export type CodeViewRenderedItem<LAnnotation> =
-  | CodeViewRenderedDiffItem<LAnnotation>
-  | CodeViewRenderedFileItem<LAnnotation>;
+export type CodeViewRenderedItem<LAnnotation, Caret> =
+  | CodeViewRenderedDiffItem<LAnnotation, Caret>
+  | CodeViewRenderedFileItem<LAnnotation, Caret>;
+
+// Everything the React layer portals into, published together so a single store
+// subscription drives per-item slots AND the global header/footer.
+export interface CodeViewSlotSnapshot<LAnnotation, Caret> {
+  // Rendered items that need React-managed slot content (per-item headers,
+  // annotations, gutter utilities), or undefined when none.
+  items: CodeViewRenderedItem<LAnnotation, Caret>[] | undefined;
+  // The always-rendered header/footer host elements React portals into, or
+  // undefined when the corresponding renderCodeViewHeader/Footer callback is not
+  // set. Because these live in the snapshot, a host mounting/unmounting changes
+  // it and triggers a publish — which is how React learns about hosts that are
+  // created on a later (theme-ready) render.
+  header: HTMLElement | undefined;
+  footer: HTMLElement | undefined;
+  searchPanel?: SearchPanelSlot;
+}
 
 export interface CodeViewLineSelection {
   id: string;
   range: SelectedLineRange;
 }
 
-export interface CodeViewCoordinator<LAnnotation> {
+export interface CodeViewCoordinator<LAnnotation, Caret> {
+  hasSearchPanelRenderer?: boolean;
   hasHeaderRenderers: boolean;
   hasAnnotationRenderer: boolean;
   hasGutterRenderer: boolean;
   onSnapshotChange(
-    snapshot: CodeViewRenderedItem<LAnnotation>[] | undefined
+    snapshot: CodeViewSlotSnapshot<LAnnotation, Caret> | undefined
   ): void;
 }
 
-export type CodeViewScrollListener<LAnnotation> = (
+export type CodeViewScrollListener<LAnnotation, Caret> = (
   scrollTop: number,
-  viewer: CodeView<LAnnotation>
+  viewer: CodeView<LAnnotation, Caret>
 ) => void;
 
 type OverloadCallbackArgs<TCallback> = TCallback extends (
@@ -181,54 +316,61 @@ type CallbackReturn<TCallback> = TCallback extends (
 
 type OverloadFileCallbackArgs<
   LAnnotation,
-  TKey extends keyof FileOptions<LAnnotation>,
-> = OverloadCallbackArgs<NonNullable<FileOptions<LAnnotation>[TKey]>>;
+  Caret,
+  TKey extends keyof FileOptions<LAnnotation, Caret>,
+> = OverloadCallbackArgs<NonNullable<FileOptions<LAnnotation, Caret>[TKey]>>;
 
 type OverloadDiffCallbackArgs<
   LAnnotation,
-  TKey extends keyof FileDiffOptions<LAnnotation>,
-> = OverloadCallbackArgs<NonNullable<FileDiffOptions<LAnnotation>[TKey]>>;
+  Caret,
+  TKey extends keyof FileDiffOptions<LAnnotation, Caret>,
+> = OverloadCallbackArgs<
+  NonNullable<FileDiffOptions<LAnnotation, Caret>[TKey]>
+>;
 
 type CodeViewFileOptionCallback<
   LAnnotation,
-  TKey extends keyof FileOptions<LAnnotation>,
+  Caret,
+  TKey extends keyof FileOptions<LAnnotation, Caret>,
 > = (
   ...args: [
-    ...OverloadFileCallbackArgs<LAnnotation, TKey>,
-    context: CodeViewFileItemContext<LAnnotation>,
+    ...OverloadFileCallbackArgs<LAnnotation, Caret, TKey>,
+    context: CodeViewFileItemContext<LAnnotation, Caret>,
   ]
-) => CallbackReturn<NonNullable<FileOptions<LAnnotation>[TKey]>>;
+) => CallbackReturn<NonNullable<FileOptions<LAnnotation, Caret>[TKey]>>;
 
 type CodeViewDiffOptionCallback<
   LAnnotation,
-  TKey extends keyof FileDiffOptions<LAnnotation>,
+  Caret,
+  TKey extends keyof FileDiffOptions<LAnnotation, Caret>,
 > = (
   ...args: [
-    ...OverloadDiffCallbackArgs<LAnnotation, TKey>,
-    context: CodeViewDiffItemContext<LAnnotation>,
+    ...OverloadDiffCallbackArgs<LAnnotation, Caret, TKey>,
+    context: CodeViewDiffItemContext<LAnnotation, Caret>,
   ]
-) => CallbackReturn<NonNullable<FileDiffOptions<LAnnotation>[TKey]>>;
+) => CallbackReturn<NonNullable<FileDiffOptions<LAnnotation, Caret>[TKey]>>;
 
 type CodeViewOptionCallback<
   LAnnotation,
-  TKey extends keyof FileOptions<LAnnotation> &
-    keyof FileDiffOptions<LAnnotation>,
+  Caret,
+  TKey extends keyof FileOptions<LAnnotation, Caret> &
+    keyof FileDiffOptions<LAnnotation, Caret>,
 > = {
   (
     ...args: [
-      ...OverloadFileCallbackArgs<LAnnotation, TKey>,
-      context: CodeViewFileItemContext<LAnnotation>,
+      ...OverloadFileCallbackArgs<LAnnotation, Caret, TKey>,
+      context: CodeViewFileItemContext<LAnnotation, Caret>,
     ]
-  ): CallbackReturn<NonNullable<FileOptions<LAnnotation>[TKey]>>;
+  ): CallbackReturn<NonNullable<FileOptions<LAnnotation, Caret>[TKey]>>;
   (
     ...args: [
-      ...OverloadDiffCallbackArgs<LAnnotation, TKey>,
-      context: CodeViewDiffItemContext<LAnnotation>,
+      ...OverloadDiffCallbackArgs<LAnnotation, Caret, TKey>,
+      context: CodeViewDiffItemContext<LAnnotation, Caret>,
     ]
-  ): CallbackReturn<NonNullable<FileDiffOptions<LAnnotation>[TKey]>>;
+  ): CallbackReturn<NonNullable<FileDiffOptions<LAnnotation, Caret>[TKey]>>;
 };
 
-const CODE_VIEW_DIFF_OPTION_KEYS = [
+export const CODE_VIEW_DIFF_OPTION_KEYS = [
   'theme',
   'disableLineNumbers',
   'overflow',
@@ -236,6 +378,7 @@ const CODE_VIEW_DIFF_OPTION_KEYS = [
   'disableFileHeader',
   'disableVirtualizationBuffers',
   'preferredHighlighter',
+  'deferHydrationHighlight',
   'useCSSClasses',
   'useTokenTransformer',
   'tokenizeMaxLineLength',
@@ -245,6 +388,8 @@ const CODE_VIEW_DIFF_OPTION_KEYS = [
   'diffIndicators',
   'disableBackground',
   'expandUnchanged',
+  'loadDiffFiles',
+  'parseDiffOptions',
   'collapsedContextThreshold',
   'lineDiffType',
   'maxLineDiffLength',
@@ -260,7 +405,7 @@ const CODE_VIEW_DIFF_OPTION_KEYS = [
 
 type CodeViewDiffOptionKeys = (typeof CODE_VIEW_DIFF_OPTION_KEYS)[number];
 
-const CODE_VIEW_FILE_OPTION_KEYS = [
+export const CODE_VIEW_FILE_OPTION_KEYS = [
   'theme',
   'disableLineNumbers',
   'overflow',
@@ -268,6 +413,7 @@ const CODE_VIEW_FILE_OPTION_KEYS = [
   'disableFileHeader',
   'disableVirtualizationBuffers',
   'preferredHighlighter',
+  'deferHydrationHighlight',
   'useCSSClasses',
   'useTokenTransformer',
   'tokenizeMaxLineLength',
@@ -284,51 +430,78 @@ const CODE_VIEW_FILE_OPTION_KEYS = [
 
 type CodeViewFileOptionKeys = (typeof CODE_VIEW_FILE_OPTION_KEYS)[number];
 
-type CodeViewPassThroughOptions<LAnnotation> = Pick<
-  FileDiffOptions<LAnnotation>,
+type CodeViewPassThroughOptions<LAnnotation, Caret> = Pick<
+  FileDiffOptions<LAnnotation, Caret>,
   CodeViewDiffOptionKeys
 >;
 
-type CodeViewMode = 'file' | 'diff';
+export type CodeViewMode = 'file' | 'diff';
+
+// Mode-indexed lookups for the onItemEditComplete signature, so a file event
+// always pairs with a file item and a diff event with a diff item.
+export interface CodeViewItemEditCompleteEventMap<LAnnotation, Caret> {
+  file: FileEditCompleteEvent<LAnnotation, Caret>;
+  diff: FileDiffEditCompleteEvent<LAnnotation, Caret>;
+}
+
+export interface CodeViewModeItemMap<LAnnotation> {
+  file: CodeViewFileItem<LAnnotation>;
+  diff: CodeViewDiffItem<LAnnotation>;
+}
+
+export type CodeViewItemEditCompleteHandler<LAnnotation, Caret> = <
+  TMode extends CodeViewMode,
+>(
+  event: CodeViewItemEditCompleteEventMap<LAnnotation, Caret>[TMode],
+  item: CodeViewModeItemMap<LAnnotation>[TMode],
+  nextItem: CodeViewModeItemMap<LAnnotation>[TMode]
+) => EditCompletionDecision;
 
 type CodeViewModeItemContext<
   LAnnotation,
+  Caret,
   TMode extends CodeViewMode,
 > = TMode extends 'file'
-  ? CodeViewFileItemContext<LAnnotation>
-  : CodeViewDiffItemContext<LAnnotation>;
+  ? CodeViewFileItemContext<LAnnotation, Caret>
+  : CodeViewDiffItemContext<LAnnotation, Caret>;
 
 type CodeViewModeOptionCallback<
   LAnnotation,
+  Caret,
   TMode extends CodeViewMode,
   TKey extends CodeViewSharedCallbackKeys | CodeViewSelectionCallbackKeys,
 > = TMode extends 'file'
-  ? CodeViewFileOptionCallback<LAnnotation, TKey>
-  : CodeViewDiffOptionCallback<LAnnotation, TKey>;
+  ? CodeViewFileOptionCallback<LAnnotation, Caret, TKey>
+  : CodeViewDiffOptionCallback<LAnnotation, Caret, TKey>;
 
 type CodeViewModeInternalOptionCallback<
   LAnnotation,
+  Caret,
   TMode extends CodeViewMode,
   TKey extends CodeViewSharedCallbackKeys | CodeViewSelectionCallbackKeys,
 > = (
   ...args: [
     ...OverloadCallbackArgs<
-      NonNullable<CodeViewModeOptions<LAnnotation, TMode>[TKey]>
+      NonNullable<CodeViewModeOptions<LAnnotation, Caret, TMode>[TKey]>
     >,
-    CodeViewModeItemContext<LAnnotation, TMode>,
+    CodeViewModeItemContext<LAnnotation, Caret, TMode>,
   ]
-) => CallbackReturn<NonNullable<CodeViewModeOptions<LAnnotation, TMode>[TKey]>>;
+) => CallbackReturn<
+  NonNullable<CodeViewModeOptions<LAnnotation, Caret, TMode>[TKey]>
+>;
 
 type CodeViewModeOptions<
   LAnnotation,
+  Caret,
   TMode extends CodeViewMode,
 > = TMode extends 'file'
-  ? FileOptions<LAnnotation>
-  : FileDiffOptions<LAnnotation>;
+  ? FileOptions<LAnnotation, Caret>
+  : FileDiffOptions<LAnnotation, Caret>;
 
 const CODE_VIEW_SHARED_CALLBACK_KEYS = [
   'renderCustomHeader',
   'renderHeaderPrefix',
+  'renderHeaderFilenameSuffix',
   'renderHeaderMetadata',
   'renderAnnotation',
   'renderGutterUtility',
@@ -366,7 +539,7 @@ type CodeViewItemCallbackCache = Partial<
 // come from a shared prototype. This avoids retaining dozens of getter closures
 // and property descriptors per item while still letting the item instance read
 // the latest CodeView options whenever it renders.
-interface CodeViewItemOptionsState {
+interface CodeViewItemOptionsState<LAnnotation> {
   // Store the id instead of the item object so item -> instance -> options does
   // not form a strong cycle back to the item context. The id also lets
   // updateItemId() keep reused instances pointed at the current record.
@@ -374,18 +547,33 @@ interface CodeViewItemOptionsState {
   // Callback wrappers are only needed when a renderer/interaction path reads a
   // callback option, so this cache stays absent for plain CodeView items.
   callbackCache?: CodeViewItemCallbackCache;
+  // Set when the item is removed while completing an edit session, so the
+  // completion adapter can still resolve the item.
+  removedItem?: CodeViewItem<LAnnotation>;
 }
 
 type CodeViewItemOptions<
   LAnnotation,
+  Caret,
   TMode extends CodeViewMode,
-> = CodeViewModeOptions<LAnnotation, TMode> & {
-  [CODE_VIEW_ITEM_OPTIONS_STATE]: CodeViewItemOptionsState;
+> = CodeViewModeOptions<LAnnotation, Caret, TMode> & {
+  [CODE_VIEW_ITEM_OPTIONS_STATE]: CodeViewItemOptionsState<LAnnotation>;
 };
 
-function defineOptionsState<LAnnotation, TMode extends CodeViewMode>(
-  options: CodeViewModeOptions<LAnnotation, TMode>,
-  state: CodeViewItemOptionsState
+// Editor bookkeeping for one edit-mode item. `state` is the attached
+// instance's options state, shared so the id one updateItemId rename keeps
+// current serves the onChange closure and the completion adapter alike.
+// `dispose` comes from the latest `editor.edit()` attachment: it tears the
+// editor down and completes the session on the instance it attached to.
+interface CodeViewItemEditorRecord<LAnnotation, Caret> {
+  editor: CodeViewEditor<LAnnotation, Caret>;
+  state: CodeViewItemOptionsState<LAnnotation>;
+  dispose(): void;
+}
+
+function defineOptionsState<LAnnotation, Caret, TMode extends CodeViewMode>(
+  options: CodeViewModeOptions<LAnnotation, Caret, TMode>,
+  state: CodeViewItemOptionsState<LAnnotation>
 ): void {
   // Keep the state hidden from option enumeration. Renderer option builders
   // should copy known keys explicitly and must not depend on object spread.
@@ -396,24 +584,31 @@ function defineOptionsState<LAnnotation, TMode extends CodeViewMode>(
   });
 }
 
-function getItemOptionsState<LAnnotation, TMode extends CodeViewMode>(
-  options: CodeViewModeOptions<LAnnotation, TMode>
-): CodeViewItemOptionsState {
-  return (options as CodeViewItemOptions<LAnnotation, TMode>)[
+// NOTE(amadeus): It should be noted that there are times when various JS
+// tooling will try and enumerate various parts of our code when logging, and
+// sometimes this can trigger on the options prototype directly which won't
+// have access to an internal state.  This forces us to be defensive later on
+// which is important
+function getItemOptionsState<LAnnotation, Caret, TMode extends CodeViewMode>(
+  options: CodeViewModeOptions<LAnnotation, Caret, TMode>
+): CodeViewItemOptionsState<LAnnotation> | undefined {
+  return (options as CodeViewItemOptions<LAnnotation, Caret, TMode>)[
     CODE_VIEW_ITEM_OPTIONS_STATE
   ];
 }
 
-type CodeViewSharedCallbackOptions<LAnnotation> = {
+type CodeViewSharedCallbackOptions<LAnnotation, Caret> = {
   [TKey in CodeViewSharedCallbackKeys]?: CodeViewOptionCallback<
     LAnnotation,
+    Caret,
     TKey
   >;
 };
 
-type CodeViewSelectionCallbackOptions<LAnnotation> = {
+type CodeViewSelectionCallbackOptions<LAnnotation, Caret> = {
   [TKey in CodeViewSelectionCallbackKeys]?: CodeViewOptionCallback<
     LAnnotation,
+    Caret,
     TKey
   >;
 };
@@ -435,19 +630,103 @@ function defineItemOption<TOptions extends object, TKey extends keyof TOptions>(
   });
 }
 
-export interface CodeViewOptions<LAnnotation>
+export interface CodeViewOptions<LAnnotation, Caret>
   extends
-    CodeViewPassThroughOptions<LAnnotation>,
-    CodeViewSharedCallbackOptions<LAnnotation>,
-    CodeViewSelectionCallbackOptions<LAnnotation> {
+    CodeViewPassThroughOptions<LAnnotation, Caret>,
+    CodeViewSharedCallbackOptions<LAnnotation, Caret>,
+    CodeViewSelectionCallbackOptions<LAnnotation, Caret> {
   hunkSeparators?: Exclude<HunkSeparators, 'custom'>;
   itemMetrics?: Partial<VirtualFileMetrics>;
+  initialScroll?: ScrollAnchor;
   pointerEventsOnScroll?: boolean;
   smoothScrollSettings?: SmoothScrollSettings;
   stickyHeaders?: boolean;
   controlledSelection?: boolean;
   onSelectedLinesChange?(selection: CodeViewLineSelection | null): void;
   layout?: CodeViewLayout;
+  /** Find/replace behavior for the CodeView-owned search panel. */
+  searchOptions?: CodeViewSearchOptions;
+  /**
+   * Called with the search state when the panel opens and after every change,
+   * and with undefined when it closes. While `searching` is true the search is
+   * still running and the match count can still grow.
+   */
+  onSearchStateChange?(state: SearchPanelState | undefined): void;
+  /**
+   * Return an in-memory retention key for an item's editable draft and
+   * undo/redo history. Called only when CodeView creates the item's editor.
+   */
+  getEditStateKey?(item: CodeViewItem<LAnnotation>): string | undefined;
+  /**
+   * Create an editor for an item entering edit mode (`edit: true`). Providing
+   * this option is what enables item editing. Pass the given options into the
+   * editor constructor — `new Editor(editorType, options, editStateKey)` —
+   * so CodeView can track editor focus, route changes to `onItemEditChange`,
+   * and retain history when requested. Forward all supplied callbacks, including
+   * `onFocus`, `onBlur`, and `onRender`, to keep search scope and highlights
+   * synchronized with the editor.
+   * CodeView owns the returned editor's lifecycle: it
+   * associates with the edited item, suspends and resumes rendering across
+   * virtualization unmounts and collapse, and tears the editor down when the
+   * session ends (edit off or removal).
+   */
+  createEditor?<EType extends EditorType>(
+    editorType: EType,
+    options: CodeViewCreateEditorOptions<EType, LAnnotation, Caret>,
+    editStateKey?: string
+  ): Editor<EType, LAnnotation, Caret>;
+  /**
+   * Called with the editor's `EditorChangeEvent` and the owning item whenever
+   * the edited document changes, from internal (edit) changes or external
+   * (CodeViewItem) changes. The event contains that same attached editor.
+   *
+   * Do not feed these changes back into item state.
+   */
+  onItemEditChange?(
+    event: EditorChangeEvent<EditorType, LAnnotation, Caret>,
+    item: CodeViewItem<LAnnotation>
+  ): void;
+  /**
+   * Called once when an edit session ends: edit to false, the item is removed
+   * from items, or the viewer tears down (`reset()`/`cleanUp()`, where the
+   * result is not installed because the viewer is going away). Collapse does
+   * not call it because the session remains active until the item expands.
+   *
+   * The event carries the completed `file`/`fileDiff` built from the edit
+   * session. `item` is the item that owned the session, and `nextItem` is
+   * the accepted replacement CodeView built from it: the event's completed
+   * value and annotations, `edit: false`, and a bumped `version`. Return
+   * `'accept'` to install the edit — CodeView applies `nextItem` through the
+   * item update path when the item still exists, and a controlled owner puts
+   * the same `nextItem` into its state — or `'reject'` to revert. The event is
+   * frozen; re-key the accepted value in place (`event.fileDiff.cacheKey =
+   * '…'`) before accepting. The event contains the detached editor with its
+   * final pre-detach state.
+   */
+  onItemEditComplete?: CodeViewItemEditCompleteHandler<LAnnotation, Caret>;
+  /**
+   * Called after CodeView itself changes an item's `collapsed` state, as find
+   * does when it lands on a match inside a collapsed item. `item` is the item
+   * before the change and `nextItem` is the one CodeView has already applied:
+   * the new `collapsed` and a bumped `version`. An owner that keeps its own
+   * items records the change, or its next list collapses the item again.
+   *
+   * Not called for changes the owner makes through `updateItem` or `setItems`.
+   */
+  onItemCollapsedChange?(
+    item: CodeViewItem<LAnnotation>,
+    nextItem: CodeViewItem<LAnnotation>
+  ): void;
+
+  /** Render a non-virtualized element at the very start of the scroll content,
+   * before the first item. It is always rendered and scrolls with the content.
+   * Return the same element across calls and mutate it in place to update;
+   * height changes are measured automatically. */
+  renderCodeViewHeader?(): HTMLElement | undefined;
+  /** Render a non-virtualized element at the very end of the scroll content,
+   * after the last item. Always rendered; height changes are measured
+   * automatically. */
+  renderCodeViewFooter?(): HTMLElement | undefined;
 
   /** Internal dev-only check to ensure your `itemMetrics` are correct.  Its
    * automatically disabled in a production build because it will hurt
@@ -456,14 +735,57 @@ export interface CodeViewOptions<LAnnotation>
 }
 
 const DEFAULT_SCROLL_INTERACTION_RESTORE_DELAY_MS = 120;
+const SUB_PIXEL_TOLERANCE = 1;
 const SCROLLING_CODE_OVERFLOW_FIX_VARIABLE = '--diffs-overflow-override';
-const SCROLL_REBASE_CONTAINER_HEIGHT = 12_000_000;
-const SCROLL_REBASE_TRIGGER_TOP = 1_000_000;
-const SCROLL_REBASE_TARGET_TOP = 2_000_000;
-const SCROLL_REBASE_TARGET_BOTTOM =
-  SCROLL_REBASE_CONTAINER_HEIGHT - SCROLL_REBASE_TARGET_TOP;
-const SCROLL_REBASE_THRESHOLD =
-  SCROLL_REBASE_CONTAINER_HEIGHT - SCROLL_REBASE_TRIGGER_TOP;
+
+// Browsers cap how tall an element can be, so very large content scrolls
+// inside a fixed-height container instead. When the scroll position gets
+// close to either end of that container, we shift the content and jump the
+// scroll position back toward the middle, so there is always room to keep
+// scrolling.
+interface ScrollRebaseConfig {
+  // Height of the scroll container, in CSS pixels.
+  containerHeight: number;
+  // Scrolling up past this point jumps back down to `targetBottom`.
+  triggerTop: number;
+  // Where a jump lands after scrolling down past `threshold`.
+  targetTop: number;
+  // Where a jump lands after scrolling up past `triggerTop`.
+  targetBottom: number;
+  // Scrolling down past this point jumps back up to `targetTop`.
+  threshold: number;
+}
+
+function createScrollRebaseConfig(
+  containerHeight: number,
+  triggerTop: number,
+  targetTop: number
+): ScrollRebaseConfig {
+  return {
+    containerHeight,
+    triggerTop,
+    targetTop,
+    targetBottom: containerHeight - targetTop,
+    threshold: containerHeight - triggerTop,
+  };
+}
+
+const DEFAULT_SCROLL_REBASE = createScrollRebaseConfig(
+  12_000_000,
+  1_000_000,
+  2_000_000
+);
+
+// Firefox loses precision on very large positions: past about 16.7 million
+// device pixels, some letters render a pixel lower than their neighbors. A
+// smaller container keeps positions under that limit, even on high-density
+// or zoomed-in screens.
+const FIREFOX_SCROLL_REBASE = createScrollRebaseConfig(
+  2 ** 22,
+  500_000,
+  1_000_000
+);
+
 interface ScrollToAnimation {
   position: number;
   velocity: number;
@@ -473,6 +795,18 @@ interface ScrollToAnimation {
 interface SpringStepResult {
   position: number;
   velocity: number;
+}
+
+function assertEditorFactory<LAnnotation, Caret>(
+  createEditor: CodeViewOptions<LAnnotation, Caret>['createEditor']
+): asserts createEditor is NonNullable<
+  CodeViewOptions<LAnnotation, Caret>['createEditor']
+> {
+  if (createEditor == null) {
+    throw new Error(
+      'CodeView: createEditor is required for items with edit: true'
+    );
+  }
 }
 
 // A vibe slopped heuristic to detect mobile safari only
@@ -494,8 +828,12 @@ const MOBILE_SAFARI = (() => {
 
 type PendingAlignTypes = Exclude<CodeViewLineScrollTarget['align'], 'nearest'>;
 
-interface PendingLineTarget extends Omit<CodeViewLineScrollTarget, 'align'> {
+export interface PendingLineTarget extends Omit<
+  CodeViewLineScrollTarget,
+  'align'
+> {
   align?: PendingAlignTypes;
+  searchMatch?: true;
 }
 
 interface PendingRangeTarget extends Omit<CodeViewRangeScrollTarget, 'align'> {
@@ -506,13 +844,25 @@ interface PendingItemTarget extends Omit<CodeViewItemScrollTarget, 'align'> {
   align?: PendingAlignTypes;
 }
 
+interface PendingAnchorTarget {
+  type: 'anchor';
+  anchor: ScrollAnchor;
+  behavior?: CodeViewScrollBehavior;
+}
+
 type PendingScrollTarget =
+  | PendingAnchorTarget
   | CodeViewPositionScrollTarget
   | PendingLineTarget
   | PendingRangeTarget
   | PendingItemTarget;
 
-export class CodeView<LAnnotation = undefined> {
+type CodeViewItemMap<LAnnotation, Caret> = Map<
+  string,
+  CodeViewContextItem<LAnnotation, Caret>
+>;
+
+export class CodeView<LAnnotation = undefined, Caret = undefined> {
   static __STOP = false;
   static __lastScrollPosition = 0;
 
@@ -522,43 +872,73 @@ export class CodeView<LAnnotation = undefined> {
     intersectionObserverMargin: 0,
     resizeDebugging: false,
   };
-  private items: CodeViewContextItem<LAnnotation>[] = [];
-  private idToItem: Map<string, CodeViewContextItem<LAnnotation>> = new Map();
+  /** @internal Public for internal classes to utilize. */
+  public items: CodeViewContextItem<LAnnotation, Caret>[] = [];
+  /** @internal Public for internal classes to utilize. */
+  public idToItem: CodeViewItemMap<LAnnotation, Caret> = new Map();
+  /** @internal Public for internal classes to utilize. */
+  public focusedEditor: CodeViewItemOptionsState<LAnnotation> | undefined;
   private selectedLines: CodeViewLineSelection | null = null;
+  // One editor per edit-mode item, created lazily via options.createEditor.
+  // Entries survive virtualization unmounts with their editor association;
+  // attachedEditors tracks which entries currently render an editor surface.
+  // Each record shares its instance's options
+  // state, whose `id` updateItemId keeps pointed at the current item.
+  private itemEditors: Map<
+    string,
+    CodeViewItemEditorRecord<LAnnotation, Caret>
+  > = new Map();
+  private attachedEditors: Set<string> = new Set();
   // NOTE(amadeus): We should probably attach an id to instances and use that
   // for lookups, instead of maintaining this map...
   private instanceToItem: Map<
-    VirtualizedFileDiff<LAnnotation> | VirtualizedFile<LAnnotation>,
-    CodeViewContextItem<LAnnotation>
+    CodeViewVirtualizedInstanceKey,
+    CodeViewContextItem<LAnnotation, Caret>
   > = new Map();
+  // setItems can move mounted records outside the previous render range
+  // before the next render. Track them by identity so cleanup still finds them.
+  private mountedItems = new Set<CodeViewContextItem<LAnnotation, Caret>>();
   private layoutDirtyIndex: number | undefined;
   private pendingLayoutReset: PendingCodeViewLayoutReset | undefined;
   private renderOptionsRevision = 0;
-  private slotCoordinator: CodeViewCoordinator<LAnnotation> | undefined;
-  private slotSnapshot: CodeViewRenderedItem<LAnnotation>[] | undefined;
-  private scrollListeners: Set<CodeViewScrollListener<LAnnotation>> = new Set();
+  private slotCoordinator: CodeViewCoordinator<LAnnotation, Caret> | undefined;
+  private slotSnapshot: CodeViewSlotSnapshot<LAnnotation, Caret> | undefined;
+  private searchPanelSlot?: SearchPanelSlot;
+  private scrollListeners: Set<CodeViewScrollListener<LAnnotation, Caret>> =
+    new Set();
   private scrollHeight = 0;
   private containerHeight = -1;
   private scrollTop: number = 0;
-  private scrollPageOffset: number = 0;
+  /** @internal Public for internal classes to utilize. */
+  public scrollPageOffset: number = 0;
+  private readonly scrollRebaseConfig: ScrollRebaseConfig = isFirefox()
+    ? FIREFOX_SCROLL_REBASE
+    : DEFAULT_SCROLL_REBASE;
   private scrollDirty = true;
   private scrollInteractionFixTimer: ReturnType<typeof setTimeout> | undefined;
   private pointerEventsDisabled = false;
   private codeOverflowFix = false;
   private height: number = 0;
   private heightDirty = true;
+  // ResizeObserver keeps the last known layout state up to date.
+  private rootHasBox: boolean | undefined;
   private windowSpecs: VirtualWindowSpecs = { top: 0, bottom: 0 };
-  private renderState = {
+  /** @internal Public for internal classes to utilize. */
+  public renderState = {
     scrollTop: -1,
+    viewportHeight: 0,
     firstIndex: -1,
     lastIndex: -1,
     stickyHeight: 0,
     stickyTop: -1,
     stickyBottom: -1,
+    // Set when a render could not measure its rows because the root lost its
+    // layout during that frame. The next render measures everything rendered.
+    measurementsPending: false,
   };
   private itemMetricsCache: VirtualFileMetrics = DEFAULT_CODE_VIEW_FILE_METRICS;
-  private readonly fileOptionsPrototype: FileOptions<LAnnotation>;
-  private readonly diffOptionsPrototype: FileDiffOptions<LAnnotation>;
+  private readonly fileOptionsPrototype: FileOptions<LAnnotation, Caret>;
+  private readonly diffOptionsPrototype: FileDiffOptions<LAnnotation, Caret>;
   // Pending scroll target, either instant or smooth. The next render cycle
   // will attempt to resolve it's position instantly or as part of a dynamic
   // animation.
@@ -569,8 +949,15 @@ export class CodeView<LAnnotation = undefined> {
   //   target mid-flight.
   // - 'position' targets settle on the first frame that applies their
   //   scrollTop — there is no layout-dependent destination to chase.
-  private pendingScrollTarget: PendingScrollTarget | undefined;
-  private pendingLayoutAnchor: ScrollAnchor | undefined;
+  /** @internal Public for CodeViewSearchManager, to see a scroll to a match. */
+  public pendingScrollTarget: PendingScrollTarget | undefined;
+  private pendingScrollDone:
+    | ((result: ScrollRequestResult) => void)
+    | undefined;
+  private pendingInitialScroll: ScrollAnchor | undefined;
+  private pendingLayoutAnchor: ItemAnchor | LineAnchor | undefined;
+  private shouldFixContainerFocus = false;
+  private focusedItemId: string | undefined;
 
   // Active smooth-scroll animation state. Only populated while a scrollTo
   // with `behavior: 'smooth'` is in flight; cleared on settle (position +
@@ -584,10 +971,32 @@ export class CodeView<LAnnotation = undefined> {
 
   private root: HTMLElement | undefined;
   private resizeObserver: ResizeObserver | undefined;
+  private readonly search: CodeViewSearchManager<LAnnotation, Caret> =
+    new CodeViewSearchManager(this, (slot) => {
+      if (this.searchPanelSlot === slot) return;
+      this.searchPanelSlot = slot;
+      this.flushSlotCoordinator();
+    });
 
-  private container: HTMLDivElement | undefined = document.createElement('div');
+  /** @internal Public for CodeViewSearchManager, to mount the find panel. */
+  public container: HTMLDivElement | undefined = document.createElement('div');
   private stickyContainer = document.createElement('div');
   private stickyOffset = document.createElement('div');
+  // Always-rendered, non-virtualized header/footer hosts (element wrapper,
+  // last-used render callback, and the measured height). They mount as
+  // normal-flow siblings of `container` inside `root` — the header before it
+  // and the footer after it.  Created lazily, never virtualized, so no pool
+  // elements required
+  private header: HeaderFooterHost = {
+    element: undefined,
+    render: undefined,
+    height: 0,
+  };
+  private footer: HeaderFooterHost = {
+    element: undefined,
+    render: undefined,
+    height: 0,
+  };
   private elementPool: HTMLElement[] = [];
   private elementPoolVersion = 0;
   private elementPoolTracker = new WeakMap<HTMLElement, number>();
@@ -596,21 +1005,32 @@ export class CodeView<LAnnotation = undefined> {
   // i.e. the react CodeView component will require a separate react cleanup
   // phase that we don't want to interrupt
   private pendingElementPool: HTMLElement[] = [];
-  private options: CodeViewOptions<LAnnotation>;
+  public options: CodeViewOptions<LAnnotation, Caret>;
   private workerManager: WorkerPoolManager | undefined;
-  private isContainerManaged: boolean;
+  private isReadySubscription: (() => void) | undefined;
+  private pendingHighlighterTheme: DiffsThemeNames | ThemesType | undefined;
+  public readonly isComponentManaged: boolean;
+  // Annotations are tied to a matching file or diff, and if we have a content
+  // update that has a pending highlight, we'd show the old content and
+  // annotations until we get the new highlighted response. In these cases we
+  // need to re-publish the slot snapshot once the new content renders.
+  private slotSnapshotStale = false;
 
   constructor(
-    options: CodeViewOptions<LAnnotation> = { theme: DEFAULT_THEMES },
+    options: CodeViewOptions<LAnnotation, Caret> = { theme: DEFAULT_THEMES },
     workerManager?: WorkerPoolManager | undefined,
-    isContainerManaged = false
+    isComponentManaged = false
   ) {
     this.options = options;
+    const { initialScroll } = options;
+    if (initialScroll != null) {
+      this.pendingInitialScroll = { ...initialScroll };
+    }
     this.computeMetricsCache(options.itemMetrics);
     this.fileOptionsPrototype = this.createFileOptionsPrototype();
     this.diffOptionsPrototype = this.createDiffOptionsPrototype();
     this.workerManager = workerManager;
-    this.isContainerManaged = isContainerManaged;
+    this.isComponentManaged = isComponentManaged;
 
     this.stickyOffset.style.contain = 'layout size';
     this.stickyContainer.style.position = 'sticky';
@@ -623,6 +1043,15 @@ export class CodeView<LAnnotation = undefined> {
 
   private getLayout(): CodeViewLayout {
     return this.options.layout ?? DEFAULT_CODE_VIEW_LAYOUT;
+  }
+
+  // Absolute offset (in scroll pixels) from the top of the scroll content to the
+  // first virtualized item. paddingTop is the container's top margin; the header
+  // host height is the always-rendered header that sits before the items and
+  // pushes every item down by its measured height. Anchor/scroll-target math adds
+  // this to an item's local `top` to get its absolute scroll position.
+  public getItemTopOffset(): number {
+    return this.getLayout().paddingTop + this.header.height;
   }
 
   private computeMetricsCache(
@@ -653,17 +1082,15 @@ export class CodeView<LAnnotation = undefined> {
     return this.options.pointerEventsOnScroll !== true;
   }
 
-  private shouldValidateItemHeights(): boolean {
-    return (
-      DIFFS_DEVELOPMENT_BUILD &&
-      this.options.__devOnlyValidateItemHeights === true
-    );
-  }
-
   private validateRenderedItemHeight(
-    item: CodeViewContextItem<LAnnotation>
+    item: CodeViewContextItem<LAnnotation, Caret>
   ): void {
-    if (!this.shouldValidateItemHeights() || item.element == null) {
+    if (
+      typeof process === 'undefined' ||
+      process.env.NODE_ENV !== 'development' ||
+      this.options.__devOnlyValidateItemHeights !== true ||
+      item.element == null
+    ) {
       return;
     }
 
@@ -673,7 +1100,7 @@ export class CodeView<LAnnotation = undefined> {
     }
 
     const expectedHeight = stickySpecs.height;
-    const actualHeight = item.element.getBoundingClientRect().height;
+    const actualHeight = layoutHeight(item.element);
 
     if (expectedHeight === actualHeight) {
       return;
@@ -696,6 +1123,55 @@ export class CodeView<LAnnotation = undefined> {
         windowSpecs: { ...this.windowSpecs },
         element: item.element,
         instance: item.instance,
+      }
+    );
+  }
+
+  // Dev-only invariant check: the sticky container only holds the currently
+  // rendered item content, so its measured block-size must equal the
+  // `stickyHeight` we derived from the first/last item sticky specs. Individual
+  // item heights can all be correct while this aggregate is still wrong (for
+  // example when an edge item reports a logical-bottom offset while it only
+  // rendered its header), and that mismatch is what drives the sticky container
+  // to position against the wrong bounds.
+  private validateStickyContainerHeight(): void {
+    if (
+      typeof process === 'undefined' ||
+      process.env.NODE_ENV !== 'development' ||
+      this.options.__devOnlyValidateItemHeights !== true
+    ) {
+      return;
+    }
+
+    const { firstIndex, lastIndex, stickyHeight, stickyTop, stickyBottom } =
+      this.renderState;
+    if (firstIndex === -1 || lastIndex === -1) {
+      return;
+    }
+
+    const actualHeight = layoutHeight(this.stickyContainer);
+    if (Math.abs(actualHeight - stickyHeight) < SUB_PIXEL_TOLERANCE) {
+      return;
+    }
+
+    console.error(
+      'CodeView: sticky container height does not match computed layout',
+      {
+        computedStickyHeight: stickyHeight,
+        actualStickyHeight: actualHeight,
+        delta: actualHeight - stickyHeight,
+        stickyTop,
+        stickyBottom,
+        firstIndex,
+        lastIndex,
+        firstStickySpecs:
+          this.items[firstIndex]?.instance.getAdvancedStickySpecs(),
+        lastStickySpecs:
+          this.items[lastIndex]?.instance.getAdvancedStickySpecs(),
+        scrollTop: this.getScrollTop(),
+        scrollPageOffset: this.scrollPageOffset,
+        windowSpecs: { ...this.windowSpecs },
+        stickyContainer: this.stickyContainer,
       }
     );
   }
@@ -759,6 +1235,101 @@ export class CodeView<LAnnotation = undefined> {
     this.container?.style.setProperty('margin-bottom', `${paddingBottom}px`);
   }
 
+  // Mount/unmount/re-populate the header and footer hosts to match the current
+  // renderCodeViewHeader/renderCodeViewFooter options. Runs inside the render
+  // cycle (see computeRenderRangeAndEmit), so the first render, later option
+  // changes, and content updates all converge on one path. Returns true when a
+  // host's content changed (a fresh mount or a swapped callback) so the render
+  // cycle takes a synchronous height measurement in the following read phase.
+  private reconcileHeaderFooterHosts(): boolean {
+    const headerChanged = this.reconcileHost('header');
+    const footerChanged = this.reconcileHost('footer');
+    return headerChanged || footerChanged;
+  }
+
+  // Reconcile a single host record: create + position + populate it when its
+  // callback first appears, re-populate it when the callback reference changes,
+  // and tear it down when the callback is removed. Otherwise the mounted host is
+  // left untouched (its content is owned by the caller, or by React via a portal).
+  // Mutates the record in place and returns whether its content changed.
+  private reconcileHost(type: 'header' | 'footer'): boolean {
+    const { root, container } = this;
+    if (root == null || container == null) {
+      return false;
+    }
+
+    const host = type === 'header' ? this.header : this.footer;
+    const render =
+      type === 'header'
+        ? this.options.renderCodeViewHeader
+        : this.options.renderCodeViewFooter;
+
+    // Callback removed → the host should not exist; tear it down and reset height.
+    if (render == null) {
+      if (host.element == null) {
+        return false;
+      }
+      this.resizeObserver?.unobserve(host.element);
+      host.element.remove();
+      host.element = undefined;
+      host.render = undefined;
+      this.setHostHeight(host, 0);
+      return false;
+    }
+
+    // Same callback on a mounted host → its content is already current (the
+    // common per-frame path).
+    if (host.element != null && render === host.render) {
+      return false;
+    }
+
+    // Callback added or swapped → ensure the host exists, then repopulate it from
+    // the callback's latest output. A returned element replaces the content; a
+    // nullish return empties the host, EXCEPT in container-managed (React) mode
+    // where React owns the host's light DOM via a portal, so it is left untouched
+    // (mirroring how cleanElement guards item light DOM).
+    const element =
+      host.element ??
+      createCodeViewHeaderFooterHostElement(
+        type,
+        container,
+        this.resizeObserver
+      );
+    host.element = element;
+    const content = render();
+    if (content != null) {
+      element.replaceChildren(content);
+    } else if (!this.isComponentManaged && element.children.length > 0) {
+      element.textContent = '';
+    }
+    host.render = render;
+    return true;
+  }
+
+  // Store a host's measured height, flagging the scroll state dirty when it
+  // actually changed so the surrounding render cycle re-derives the scroll range
+  // and re-anchors (the header offset shifts every item's position).
+  private setHostHeight(host: HeaderFooterHost, height: number): void {
+    if (host.height === height) {
+      return;
+    }
+    host.height = height;
+    this.scrollDirty = true;
+  }
+
+  // Read the mounted hosts' heights from the DOM. Called only in the render
+  // cycle's read phase (right before reconcileRenderedItems) on a change frame, so
+  // these getBoundingClientRect reads batch into the same reflow as the item
+  // height reads instead of forcing a separate reflow during the write phase.
+  private measureMountedHosts(): void {
+    if (this.header.element != null) {
+      this.setHostHeight(this.header, layoutHeight(this.header.element));
+    }
+    if (this.footer.element != null) {
+      this.setHostHeight(this.footer, layoutHeight(this.footer.element));
+    }
+  }
+
   public setup(root: HTMLElement): void {
     if (this.root != null) {
       throw new Error('CodeView.setup: already setup');
@@ -766,6 +1337,9 @@ export class CodeView<LAnnotation = undefined> {
     this.workerManager?.subscribeToThemeChanges(this);
     this.root = root;
     this.root.style.overflowAnchor = 'none';
+    if (!this.root.hasAttribute('tabindex')) {
+      this.root.tabIndex = -1;
+    }
     this.container ??= document.createElement('div');
     // NOTE(amadeus): We can't put `size` in here or it breaks
     // Firefox's sticky headers
@@ -794,47 +1368,85 @@ export class CodeView<LAnnotation = undefined> {
     this.root.addEventListener('pointerdown', this.clearPendingScroll, {
       passive: true,
     });
+    this.root.addEventListener('keydown', this.search.handleKeyDown, true);
     this.root.addEventListener('keydown', this.clearPendingScroll, {
       passive: true,
     });
-    this.resizeObserver.observe(this.root);
+    this.root.addEventListener('focusin', this.handleItemInteraction, true);
+    this.root.addEventListener('click', this.handleItemInteraction, true);
+    this.root.addEventListener('focusout', this.handleFocusOut);
+    this.resizeObserver.observe(this.root, { box: 'border-box' });
     this.render(true);
 
-    // FIXME(amadeus): Remove me before release
-    window.__INSTANCE = this;
-    // Test code to bring back in if needed
-    // window.__CODE_VIEW_SCROLL_BEFORE_REBASE = (pixelsBefore = 1_000) => {
-    //   const target = this.clampScrollTop(
-    //     this.scrollPageOffset + SCROLL_REBASE_THRESHOLD - pixelsBefore
-    //   );
-    //   this.scrollTo({
-    //     type: 'position',
-    //     position: target,
-    //     behavior: 'instant',
-    //   });
-    // };
-    window.__TOGGLE = () => {
-      if (CodeView.__STOP) {
-        CodeView.__STOP = false;
-        this.scrollTo({
-          type: 'position',
-          position: CodeView.__lastScrollPosition,
-          behavior: 'instant',
-        });
-      } else {
-        CodeView.__lastScrollPosition = this.getScrollTop();
-        CodeView.__STOP = true;
-      }
-    };
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development'
+    ) {
+      window.__INSTANCE = this;
+      window.__TOGGLE = () => {
+        if (CodeView.__STOP) {
+          CodeView.__STOP = false;
+          this.scrollTo({
+            type: 'position',
+            position: CodeView.__lastScrollPosition,
+            behavior: 'instant',
+          });
+        } else {
+          CodeView.__lastScrollPosition = this.getScrollTop();
+          CodeView.__STOP = true;
+        }
+      };
+    }
   }
 
   public reset(): void {
+    dequeueRender(this.computeRenderRangeAndEmit);
+    this.clearReadySubscription();
+    this.workerManager?.cancelLocalThemeRender(this);
+    this.search.closeInPlace();
     this.restoreScrollInteractions();
     this.cleanAllRenderedItems();
+    const { items: discardedItems } = this;
+    // Ending an edit session must fire onItemEditComplete. All items are being
+    // discarded, so sessions end like item removals: nothing gets installed or
+    // written back. Sessions settle after the item maps below are cleared, to
+    // ensure they act like removals
+    const teardownSessions = [...this.itemEditors.values()].map((record) => {
+      const item = this.idToItem.get(record.state.id);
+      if (item != null) {
+        record.state.removedItem = item.item;
+      }
+      return record;
+    });
+    this.itemEditors.clear();
+    this.focusedEditor = undefined;
+    this.attachedEditors.clear();
     this.selectedLines = null;
-    this.items.length = 0;
+    this.items = [];
     this.idToItem.clear();
     this.instanceToItem.clear();
+    let failed = false;
+    let failure: unknown;
+    for (const record of teardownSessions) {
+      try {
+        record.editor.cleanUp('discard');
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+      }
+    }
+    for (const item of discardedItems) {
+      try {
+        item.instance.cleanUp();
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+      }
+    }
     this.layoutDirtyIndex = undefined;
     this.pendingLayoutReset = undefined;
     this.stickyContainer.textContent = '';
@@ -843,6 +1455,8 @@ export class CodeView<LAnnotation = undefined> {
     this.containerHeight = -1;
     this.windowSpecs = { top: 0, bottom: 0 };
     this.pendingLayoutAnchor = undefined;
+    this.cancelScroll();
+    this.shouldFixContainerFocus = false;
     this.height = 0;
     this.scrollTop = 0;
     this.scrollPageOffset = 0;
@@ -853,72 +1467,94 @@ export class CodeView<LAnnotation = undefined> {
     // NOTE(amadeus): Container managed CodeView controls when flushing
     // occurs. This is mostly to make imperative vanilla js api easier to work
     // with
-    if (!this.isContainerManaged) {
+    if (!this.isComponentManaged) {
       this.flushSlotCoordinator();
+    }
+    if (failed) {
+      throw failure;
     }
   }
 
   public cleanUp(): void {
-    this.reset();
+    // A throwing completion handler must not stop the teardown below; the
+    // reset settles every session first and its error rethrows at the end.
+    let resetFailed = false;
+    let resetFailure: unknown;
+    try {
+      this.reset();
+    } catch (error) {
+      resetFailed = true;
+      resetFailure = error;
+    }
+    // Completion handlers can call back into CodeView while reset settles
+    // sessions, so discard any render they queued before detaching the root.
+    dequeueRender(this.computeRenderRangeAndEmit);
+    this.workerManager?.cancelLocalThemeRender(this);
     this.clearElementPool();
     this.restoreScrollInteractions();
     this.workerManager?.unsubscribeToThemeChanges(this);
     this.resizeObserver?.disconnect();
     this.resizeObserver = undefined;
+    this.rootHasBox = undefined;
     this.root?.removeEventListener('scroll', this.handleScroll);
     this.root?.removeEventListener('wheel', this.clearPendingScroll);
     this.root?.removeEventListener('touchstart', this.clearPendingScroll);
     this.root?.removeEventListener('pointerdown', this.clearPendingScroll);
+    this.root?.removeEventListener('keydown', this.search.handleKeyDown, true);
     this.root?.removeEventListener('keydown', this.clearPendingScroll);
+    this.root?.removeEventListener('focusin', this.handleItemInteraction, true);
+    this.root?.removeEventListener('click', this.handleItemInteraction, true);
+    this.root?.removeEventListener('focusout', this.handleFocusOut);
+    this.focusedItemId = undefined;
     this.root?.style.removeProperty('overflow-anchor');
     this.container?.remove();
     this.stickyOffset.remove();
     this.stickyContainer.remove();
     this.stickyContainer.textContent = '';
+    this.header.element?.remove();
+    this.header.element = undefined;
+    this.header.render = undefined;
+    this.header.height = 0;
+    this.footer.element?.remove();
+    this.footer.element = undefined;
+    this.footer.render = undefined;
+    this.footer.height = 0;
     this.root = undefined;
     this.container = undefined;
+    this.search.clearTheme();
+    if (resetFailed) {
+      throw resetFailure;
+    }
   }
 
   private cleanAllRenderedItems() {
-    if (this.renderState.firstIndex === -1) {
-      return;
-    }
-    for (
-      let index = this.renderState.firstIndex;
-      index <= this.renderState.lastIndex;
-      index++
-    ) {
-      const item = this.items[index];
-      if (item == null) {
-        throw new Error(
-          `CodeView.cleanAllRenderedItems: Item does not exist at index: ${index}`
-        );
-      }
+    for (const item of this.mountedItems) {
       this.releaseRenderedItem(item);
     }
   }
 
-  private primeScrollTarget(target: PendingScrollTarget): void {
+  private primeScrollTarget(pending: PendingScrollTarget): void {
+    const target = pending.type === 'anchor' ? pending.anchor : pending;
     if (target.type === 'position') return;
 
     const item = this.idToItem.get(target.id);
     if (item == null) return;
 
-    item.instance.primeHighlightCache();
+    void item.instance.primeHighlightCache();
   }
 
   private getElementPoolLimit() {
     const viewportSize = this.getHeight() + this.config.overscrollSize * 2;
     const { diffHeaderHeight } = this.itemMetricsCache;
     // The goal here roughly is to hold an element pool that's maxed out at
-    // around the size of all collapsed files, doubled if `isContainerManaged`
+    // around the size of all collapsed files, doubled if `isComponentManaged`
     // because we have to wait an additional render tick to actually re-use the
     // elements
     return (
       Math.max(
         8,
         Math.ceil(viewportSize / Math.max(diffHeaderHeight, 10)) + 1
-      ) * (this.isContainerManaged ? 2 : 1)
+      ) * (this.isComponentManaged ? 2 : 1)
     );
   }
 
@@ -933,17 +1569,143 @@ export class CodeView<LAnnotation = undefined> {
     return element;
   }
 
-  private releaseRenderedItem(item: CodeViewContextItem<LAnnotation>): void {
+  private releaseRenderedItem(
+    item: CodeViewContextItem<LAnnotation, Caret>
+  ): void {
     const { element } = item;
+    if (element != null && this.renderedItemOwnsFocus(element)) {
+      this.shouldFixContainerFocus = true;
+    }
+
+    if (this.focusedEditor?.id === item.item.id) {
+      this.focusedEditor = undefined;
+    }
     item.instance.cleanUp(true);
-    item.element = undefined;
+    // Instance cleanup suspends the editor surface. The association stays in
+    // itemEditors so the same component and editor resume on remount.
+    this.attachedEditors.delete(item.item.id);
     if (element == null) {
       return;
     }
 
+    item.element = undefined;
+    this.mountedItems.delete(item);
     element.remove();
     this.cleanElement(element);
     this.queueElementForPool(element);
+  }
+
+  private renderedItemOwnsFocus(element: HTMLElement): boolean {
+    const { activeElement } = document;
+    return (
+      activeElement === element ||
+      element.contains(activeElement) ||
+      element.shadowRoot?.activeElement != null
+    );
+  }
+
+  private fixContainerFocus(): void {
+    if (this.shouldFixContainerFocus) {
+      this.root?.focus({ preventScroll: true });
+      this.shouldFixContainerFocus = false;
+    }
+  }
+
+  // An open search follows the item the user enters, including clicks on
+  // read-only code that cannot receive keyboard focus.
+  private handleItemInteraction = (event: FocusEvent | MouseEvent): void => {
+    if (event.target === this.root) {
+      return;
+    }
+    const focused = event.type === 'focusin';
+    if (!focused && !this.search.isOpen()) {
+      return;
+    }
+    const itemId = this.renderedItemInPath(event.composedPath())?.item.id;
+    if (focused) {
+      this.focusedItemId = itemId;
+    }
+    if (itemId != null && !this.search.ownsEvent(event)) {
+      this.search.followItem(itemId);
+    }
+  };
+
+  // Focus leaving the CodeView for nothing (a click on the page) or for an
+  // element outside the root clears the focused item; moves within the root
+  // are followed by a focusin that names the new owner. While a released
+  // item's focus is on its way to the root, the blur its teardown causes is
+  // not the user leaving.
+  private handleFocusOut = (event: FocusEvent): void => {
+    if (this.shouldFixContainerFocus) {
+      return;
+    }
+    const { relatedTarget } = event;
+    if (
+      !(relatedTarget instanceof Node) ||
+      this.root?.contains(relatedTarget) !== true
+    ) {
+      this.focusedItemId = undefined;
+    }
+  };
+
+  private renderedItemInPath(
+    path: ReadonlyArray<EventTarget | undefined>
+  ): CodeViewContextItem<LAnnotation, Caret> | undefined {
+    const { firstIndex, lastIndex } = this.renderState;
+    if (firstIndex < 0) {
+      return undefined;
+    }
+    for (let index = firstIndex; index <= lastIndex; index++) {
+      const item = this.items[index];
+      if (item?.element != null && path.includes(item.element)) {
+        return item;
+      }
+    }
+    return undefined;
+  }
+
+  // Gives focus back to the focused item's editor after virtualization
+  // released its element and parked focus on the root: once the editor is
+  // attached again and its primary caret's row is on screen, so the caret
+  // lands on its line. An open global search keeps root focus outside editors.
+  // Called for each edited item in a render pass.
+  private returnParkedFocus(
+    item: CodeViewContextItem<LAnnotation, Caret>
+  ): void {
+    const { id } = item.item;
+    if (
+      this.focusedItemId !== id ||
+      !this.rootHasFocus() ||
+      (this.search.isOpen() && this.search.state.scope?.itemId !== id)
+    ) {
+      return;
+    }
+    const record = this.itemEditors.get(id);
+    if (record == null || !this.attachedEditors.has(id)) {
+      return;
+    }
+    const primary = record.editor.getViewState().selections?.at(-1);
+    if (
+      primary == null ||
+      item.instance.lineElement(getCaretPosition(primary).line) == null
+    ) {
+      return;
+    }
+    record.editor.focus({ preventScroll: true });
+  }
+
+  // Whether the focus parked on the root by fixContainerFocus is still there.
+  private rootHasFocus(): boolean {
+    const { root } = this;
+    if (root == null) {
+      return false;
+    }
+    const rootNode = root.getRootNode();
+    const activeElement =
+      rootNode instanceof ShadowRoot
+        ? rootNode.activeElement
+        : document.activeElement;
+    return activeElement === root;
   }
 
   // Strip item-specific DOM while keeping the expensive shared shell assets
@@ -959,7 +1721,7 @@ export class CodeView<LAnnotation = undefined> {
       }
     }
 
-    if (!this.isContainerManaged) {
+    if (!this.isComponentManaged) {
       element.replaceChildren();
     }
   }
@@ -1031,7 +1793,7 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   private resolveEffectiveScrollBehavior(
-    target: CodeViewScrollTarget,
+    target: PendingScrollTarget,
     destination: number
   ): Exclude<CodeViewScrollBehavior, 'smooth-auto'> {
     if (prefersReducedMotion()) {
@@ -1048,19 +1810,59 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   public scrollTo(target: CodeViewScrollTarget): void {
+    this.search.keepView();
+    this.requestScroll(target);
+  }
+
+  /** @internal Public for internal classes to utilize */
+  public requestScroll(
+    target: CodeViewScrollTarget | PendingAnchorTarget,
+    onDone?: (result: ScrollRequestResult) => void
+  ): void {
     if (this.root == null) {
       return;
     }
-
-    const pendingTarget = this.normalizeScrollTarget(target);
-    if (pendingTarget == null) {
+    this.pendingInitialScroll = undefined;
+    // Read the box rather than trusting the observer's last report, which can
+    // be a frame behind a root that was just shown.
+    const { width, height } = this.root.getBoundingClientRect();
+    if (width === 0 && height === 0) {
+      console.error(
+        'CodeView.requestScroll: the root has no layout, scroll request ignored'
+      );
+      onDone?.('cancelled');
       return;
     }
+    this.setRootHasBox(true);
+    // Zoom or a pending scroll event can leave the cached position stale.
+    this.refreshScrollTop();
+    // Install the replacement before telling the replaced request it was
+    // cancelled, so a callback that requests again supersedes it in turn.
+    const { pendingScrollDone: replaced } = this;
+    this.pendingScrollDone = undefined;
+    this.installScrollRequest(target, onDone);
+    replaced?.('cancelled');
+  }
 
-    const destination = this.resolveScrollTargetTop(pendingTarget);
-    if (destination == null) {
+  // The newest request replaces any scroll still in flight, even when it needs
+  // no scroll of its own.
+  private installScrollRequest(
+    target: CodeViewScrollTarget | PendingAnchorTarget,
+    onDone: ((result: ScrollRequestResult) => void) | undefined
+  ): void {
+    const pendingTarget =
+      target.type === 'anchor' ? target : this.normalizeScrollTarget(target);
+    const destination =
+      pendingTarget != null
+        ? this.resolveScrollTargetTop(pendingTarget)
+        : undefined;
+    if (pendingTarget == null || destination == null) {
+      this.pendingScrollTarget = undefined;
+      this.scrollAnimation = undefined;
+      onDone?.('cancelled');
       return;
     }
+    this.pendingScrollDone = onDone;
 
     this.primeScrollTarget(pendingTarget);
 
@@ -1068,7 +1870,12 @@ export class CodeView<LAnnotation = undefined> {
       pendingTarget,
       destination
     );
-    if (behavior === 'smooth') {
+    const needsScroll =
+      roundToDevicePixel(destination) !==
+      roundToDevicePixel(this.getScrollTop());
+    // A request that is already in place stops any earlier animation, so its
+    // momentum can't carry the view away.
+    if (behavior === 'smooth' && needsScroll) {
       // Use ??= so if we have an animation in progress it will be smoothly
       // transitioned into the new target and not reset
       this.scrollAnimation ??= {
@@ -1083,8 +1890,11 @@ export class CodeView<LAnnotation = undefined> {
       this.scrollAnimation = undefined;
     }
 
-    // We'll attempt to scroll to this new target on the next render frame
-    this.suspendScrollInteractions();
+    // We'll attempt to scroll to this new target on the next render frame.
+    // Interactions are only suspended for a request that actually moves.
+    if (needsScroll) {
+      this.suspendScrollInteractions();
+    }
     this.pendingLayoutAnchor = undefined;
     this.pendingScrollTarget = pendingTarget;
     this.render();
@@ -1105,8 +1915,55 @@ export class CodeView<LAnnotation = undefined> {
     this.applySelectedLines(null, options);
   }
 
+  /**
+   * Opens the find/replace panel, or refocuses an open one, the way the find
+   * shortcut does. Apps binding the shortcut themselves (see
+   * `searchOptions.disableShortcuts`) call this from their own handler.
+   */
+  public openSearch(options?: CodeViewOpenSearchOptions): void {
+    this.search.open(options);
+  }
+
+  /** Closes the find/replace panel and clears its match highlights. */
+  public closeSearch(): void {
+    this.search.close();
+  }
+
+  // Removing a focused panel would leave focus on the page body. Keep it in
+  // the CodeView instead: on the editor the panel was searching, or on the
+  // root when there was none.
+  /** @internal Public for internal classes to utilize. */
+  public restoreFocus(scopedItemId: string | undefined): void {
+    this.root?.focus({ preventScroll: true });
+    const scopedItem =
+      scopedItemId != null ? this.idToItem.get(scopedItemId) : undefined;
+    if (scopedItem != null) {
+      this.focusedItemId = scopedItemId;
+      this.returnParkedFocus(scopedItem);
+    }
+  }
+
+  public isSearchOpen(): boolean {
+    return this.search.isOpen();
+  }
+
+  /** Steps the open panel to the next or previous match, like find-again. */
+  public navigateSearch(direction: 'next' | 'previous'): void {
+    this.search.navigate(direction);
+  }
+
   public getItem(itemId: string): CodeViewItem<LAnnotation> | undefined {
     return this.idToItem.get(itemId)?.item;
+  }
+
+  /**
+   * Returns the editor while this item is being edited. Partial diffs get an
+   * editor after their files load; scrolling away or collapsing keeps it.
+   */
+  public getEditor(
+    itemId: string
+  ): CodeViewEditor<LAnnotation, Caret> | undefined {
+    return this.itemEditors.get(itemId)?.editor;
   }
 
   public updateItem(input: CodeViewItem<LAnnotation>): boolean {
@@ -1123,7 +1980,9 @@ export class CodeView<LAnnotation = undefined> {
     this.markItemLayoutDirty(item);
     this.scrollDirty = true;
     this.render();
+    this.syncItemEditors();
     this.syncSelection();
+    this.search.rescanItem(input.id);
     return true;
   }
 
@@ -1152,31 +2011,74 @@ export class CodeView<LAnnotation = undefined> {
       this.selectedLines = { ...this.selectedLines, id: newId };
       this.options.onSelectedLinesChange?.(this.selectedLines);
     }
+    const editorRecord = this.itemEditors.get(oldId);
+    if (editorRecord != null) {
+      this.itemEditors.delete(oldId);
+      this.itemEditors.set(newId, editorRecord);
+      if (this.attachedEditors.delete(oldId)) {
+        this.attachedEditors.add(newId);
+      }
+    }
     this.renamePendingScrollTarget(oldId, newId);
-    this.renamePendingLayoutAnchor(oldId, newId);
+    this.renamePendingAnchors(oldId, newId);
+    this.search.renameItem(oldId, newId);
     this.render();
     return true;
   }
 
   public addItem(input: CodeViewItem<LAnnotation>): void {
     this.addItems([input]);
-    this.syncSelection();
   }
 
   public addItems(inputs: readonly CodeViewItem<LAnnotation>[]): void {
     this.appendItemsInternal(inputs);
+    this.syncItemEditors();
     this.syncSelection();
+    this.search.addItems(inputs.length);
+  }
+
+  public removeItem(itemId: string): boolean {
+    const item = this.idToItem.get(itemId);
+    if (item == null) {
+      console.error(`CodeView.removeItem: unknown item id "${itemId}"`);
+      return false;
+    }
+
+    const nextItems: CodeViewItem<LAnnotation>[] = [];
+    for (const current of this.items) {
+      if (current !== item) {
+        nextItems.push(current.item);
+      }
+    }
+    this.search.removeItem(itemId);
+    this.replaceItems(nextItems);
+    return true;
   }
 
   public setItems(items: readonly CodeViewItem<LAnnotation>[]): void {
-    if (items.length === 0) {
-      this.reset();
-    } else if (this.items.length === 0) {
+    this.search.invalidateScan();
+    this.replaceItems(items);
+  }
+
+  // Swaps in a new list of items, keeping the records of items that stay.
+  private replaceItems(items: readonly CodeViewItem<LAnnotation>[]): void {
+    let removedItemsById:
+      | Readonly<CodeViewItemMap<LAnnotation, Caret>>
+      | undefined;
+    if (this.items.length === 0) {
       this.appendItemsInternal(items);
     } else if (!this.tryAppendItems(items)) {
-      this.reconcileItems(items);
+      removedItemsById = this.reconcileItems(items);
+    }
+    try {
+      this.syncItemEditors(removedItemsById);
+    } finally {
+      for (const removedItem of removedItemsById?.values() ?? []) {
+        removedItem.instance.cleanUp();
+      }
     }
     this.syncSelection();
+    this.search.markMatchesDirty();
   }
 
   /**
@@ -1224,10 +2126,23 @@ export class CodeView<LAnnotation = undefined> {
     }
   }
 
+  // Pixel positions wait until reachable. Row anchors wait for their own item.
+  private getReadyInitialScroll(): ScrollAnchor | undefined {
+    const initial = this.pendingInitialScroll;
+    if (initial == null) {
+      return undefined;
+    }
+    if (initial.type === 'position') {
+      return initial.position <= this.getMaxScrollTop() ? initial : undefined;
+    }
+    return this.idToItem.has(initial.id) ? initial : undefined;
+  }
+
   private canSkipRenderForAppend(appendedTop: number): boolean {
     return (
       this.container != null &&
       this.renderState.firstIndex !== -1 &&
+      this.getReadyInitialScroll() == null &&
       this.pendingScrollTarget == null &&
       this.scrollAnimation == null &&
       this.layoutDirtyIndex == null &&
@@ -1237,9 +2152,13 @@ export class CodeView<LAnnotation = undefined> {
 
   public onThemeChange(): void {
     this.invalidateElementPool();
+    this.search.invalidateTheme();
+    this.render();
   }
 
-  public setOptions(options: CodeViewOptions<LAnnotation> | undefined): void {
+  public setOptions(
+    options: CodeViewOptions<LAnnotation, Caret> | undefined
+  ): void {
     if (options == null) {
       return;
     }
@@ -1249,7 +2168,11 @@ export class CodeView<LAnnotation = undefined> {
     const previousLayout = this.getLayout();
     const { itemMetricsCache: previousItemMetrics } = this;
 
-    if (shouldClearPool(prevOptions, options)) {
+    const themeChanged = hasThemeOptionChanged(prevOptions, options);
+    if (themeChanged) {
+      this.search.invalidateTheme();
+    }
+    if (themeChanged || prevOptions.unsafeCSS !== options.unsafeCSS) {
       this.invalidateElementPool();
     }
 
@@ -1288,12 +2211,24 @@ export class CodeView<LAnnotation = undefined> {
       this.renderOptionsRevision++;
     }
 
-    if (!this.isContainerManaged && this.items.length > 0) {
+    this.syncItemEditors();
+
+    // An empty view can still have a search panel or header/footer to update.
+    const headerFooterChanged =
+      prevOptions.renderCodeViewHeader !== options.renderCodeViewHeader ||
+      prevOptions.renderCodeViewFooter !== options.renderCodeViewFooter;
+    if (
+      !this.isComponentManaged &&
+      (this.items.length > 0 || headerFooterChanged || themeChanged)
+    ) {
       this.render();
     }
+    this.search.optionsChanged(prevOptions, options);
   }
 
-  private capturePendingLayoutAnchor(): void {
+  public capturePendingLayoutAnchor(
+    nextItems: Readonly<CodeViewItemMap<LAnnotation, Caret>> = this.idToItem
+  ): void {
     if (
       this.root == null ||
       this.items.length === 0 ||
@@ -1302,11 +2237,20 @@ export class CodeView<LAnnotation = undefined> {
       return;
     }
 
-    this.pendingLayoutAnchor = this.getScrollAnchor(this.getScrollTop());
+    const hidden = this.rootHasBox === false;
+    this.pendingLayoutAnchor = this.getScrollAnchor(
+      hidden ? this.renderState.scrollTop : this.getScrollTop(),
+      nextItems,
+      hidden ? this.renderState.viewportHeight : undefined
+    );
   }
 
   public render(immediate = false): void {
-    if (CodeView.__STOP) {
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development' &&
+      CodeView.__STOP
+    ) {
       return;
     }
     if (immediate) {
@@ -1317,8 +2261,88 @@ export class CodeView<LAnnotation = undefined> {
     }
   }
 
+  private clearReadySubscription(): void {
+    if (this.isReadySubscription == null) {
+      return;
+    }
+    this.isReadySubscription();
+    this.isReadySubscription = undefined;
+    this.pendingHighlighterTheme = undefined;
+  }
+
+  /** @internal The worker pool's theme takes precedence over the view option. */
+  public getTheme(): DiffsThemeNames | ThemesType {
+    return (
+      this.workerManager?.getFileRenderOptions().theme ??
+      this.options.theme ??
+      DEFAULT_THEMES
+    );
+  }
+
+  private isSharedHighlighterReady(): boolean {
+    const { workerManager } = this;
+    if (workerManager != null) {
+      return !workerManager.renderWhenLocalThemeLoads(
+        this,
+        this.renderOnLocalTheme
+      );
+    }
+    const theme = this.getTheme();
+    if (getHighlighterIfLoaded({ theme }) != null) {
+      this.clearReadySubscription();
+      return true;
+    }
+    // A pending request for an obsolete theme must not block the current one.
+    if (!areThemesEqual(this.pendingHighlighterTheme, theme)) {
+      this.clearReadySubscription();
+    }
+    this.isReadySubscription ??= (() => {
+      this.pendingHighlighterTheme = theme;
+      let cancelled = false;
+      void preloadHighlighter({
+        themes: getThemes(theme),
+        langs: [],
+        preferredHighlighter: resolvePreferredHighlighter(
+          this.workerManager,
+          this.options
+        ),
+      }).then(
+        () => {
+          if (cancelled) {
+            return;
+          }
+          this.clearReadySubscription();
+          this.render(true);
+        },
+        (error: unknown) => {
+          if (cancelled) {
+            return;
+          }
+          // Let a later render retry without looping on a failing loader.
+          this.clearReadySubscription();
+          if (!(error instanceof HighlighterDisposedError)) {
+            console.error(error);
+          }
+        }
+      );
+      return () => {
+        cancelled = true;
+      };
+    })();
+    return false;
+  }
+
+  private renderOnLocalTheme = (): void => {
+    this.render();
+  };
+
+  /** @internal */
+  public onHighlightError(error: unknown): void {
+    console.error(error);
+  }
+
   public instanceChanged(
-    instance: VirtualizedFile<LAnnotation> | VirtualizedFileDiff<LAnnotation>,
+    instance: CodeViewVirtualizedInstanceKey,
     layoutDirty: boolean
   ): void {
     // NOTE(amadeus): This is technically broken at the moment. What we
@@ -1334,6 +2358,10 @@ export class CodeView<LAnnotation = undefined> {
     if (layoutDirty) {
       this.markItemLayoutDirty(item);
     }
+    if (!this.itemEditors.has(item.item.id)) {
+      this.slotSnapshotStale = true;
+    }
+    this.search.rescanItem(item.item.id);
     this.render();
   }
 
@@ -1345,13 +2373,25 @@ export class CodeView<LAnnotation = undefined> {
     return this.root;
   }
 
-  public getRenderedItems(): CodeViewRenderedItem<LAnnotation>[] {
+  // The always-rendered header/footer host elements, or undefined when the
+  // corresponding renderCodeViewHeader/renderCodeViewFooter callback is not
+  // set. React reads these to portal its header/footer nodes into the
+  // vanilla-managed hosts.
+  public getHeaderElement(): HTMLElement | undefined {
+    return this.header.element;
+  }
+
+  public getFooterElement(): HTMLElement | undefined {
+    return this.footer.element;
+  }
+
+  public getRenderedItems(): CodeViewRenderedItem<LAnnotation, Caret>[] {
     const { firstIndex, lastIndex } = this.renderState;
     if (firstIndex === -1 || lastIndex === -1 || lastIndex < firstIndex) {
       return [];
     }
 
-    const renderedItems: CodeViewRenderedItem<LAnnotation>[] = [];
+    const renderedItems: CodeViewRenderedItem<LAnnotation, Caret>[] = [];
 
     for (let index = firstIndex; index <= lastIndex; index++) {
       const item = this.items[index];
@@ -1383,25 +2423,62 @@ export class CodeView<LAnnotation = undefined> {
     return renderedItems;
   }
 
+  /** @internal */
+  public get hasSearchPanelRenderer(): boolean {
+    return this.slotCoordinator?.hasSearchPanelRenderer === true;
+  }
+
   public setSlotCoordinator(
-    coordinator?: CodeViewCoordinator<LAnnotation>
+    coordinator?: CodeViewCoordinator<LAnnotation, Caret>
   ): boolean {
     if (coordinator === this.slotCoordinator) {
       return false;
     }
     this.slotCoordinator = coordinator;
+    if (this.searchPanelSlot != null && !this.hasSearchPanelRenderer) {
+      this.search.closeInPlace();
+    }
     this.slotSnapshot = undefined;
     return true;
   }
 
   public getSlotSnapshot(
-    coordinator: CodeViewCoordinator<LAnnotation>
-  ): CodeViewRenderedItem<LAnnotation>[] | undefined {
-    return getSlotSnapshot(this.getRenderedItems(), coordinator);
+    coordinator: CodeViewCoordinator<LAnnotation, Caret>
+  ): CodeViewSlotSnapshot<LAnnotation, Caret> | undefined {
+    return this.buildSlotSnapshot(coordinator);
+  }
+
+  // Combine the per-item slots with the current view-level portal targets
+  // into a single snapshot. Returns undefined only when there is nothing for
+  // React to portal.
+  private buildSlotSnapshot(
+    coordinator: CodeViewCoordinator<LAnnotation, Caret>
+  ): CodeViewSlotSnapshot<LAnnotation, Caret> | undefined {
+    const searchPanel =
+      coordinator.hasSearchPanelRenderer === true
+        ? this.searchPanelSlot
+        : undefined;
+    const items =
+      coordinator.hasHeaderRenderers ||
+      coordinator.hasAnnotationRenderer ||
+      coordinator.hasGutterRenderer
+        ? getSlotItems(this.getRenderedItems(), coordinator)
+        : undefined;
+    const { element: header } = this.header;
+    const { element: footer } = this.footer;
+    if (
+      items == null &&
+      header == null &&
+      footer == null &&
+      searchPanel == null
+    ) {
+      return undefined;
+    }
+    return { items, header, footer, searchPanel };
   }
 
   public subscribeToScroll(
-    listener: CodeViewScrollListener<LAnnotation>
+    listener: CodeViewScrollListener<LAnnotation, Caret>
   ): () => void {
     this.scrollListeners.add(listener);
     return () => {
@@ -1410,7 +2487,7 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   public getLocalTopForInstance(
-    instance: VirtualizedFile<LAnnotation> | VirtualizedFileDiff<LAnnotation>
+    instance: CodeViewVirtualizedInstanceKey
   ): number {
     const item = this.instanceToItem.get(instance);
     if (item == null) {
@@ -1421,27 +2498,44 @@ export class CodeView<LAnnotation = undefined> {
     return item.top;
   }
 
+  public scrollToInstanceLine(
+    instance: CodeViewVirtualizedInstanceKey,
+    lineNumber: number,
+    align: ScrollLogicalPosition,
+    onDone: (result: ScrollRequestResult) => void
+  ): void {
+    const item = this.instanceToItem.get(instance);
+    if (item == null) {
+      throw new Error(
+        'CodeView.scrollToInstanceLine: unknown virtualized instance'
+      );
+    }
+    this.requestScroll(
+      { type: 'line', id: item.item.id, lineNumber, align },
+      onDone
+    );
+  }
+
   public getTopForItem(id: string): number | undefined {
     const item = this.idToItem.get(id);
     if (item == null) {
       return undefined;
     }
-    return item.top + this.getLayout().paddingTop;
+    return item.top + this.getItemTopOffset();
   }
 
   private createItem(
     input: CodeViewItem<LAnnotation>,
     index: number,
     top: number
-  ): CodeViewContextItem<LAnnotation> {
+  ): CodeViewContextItem<LAnnotation, Caret> {
     const { itemMetricsCache: itemMetrics } = this;
     if (input.type === 'diff') {
-      const instance = new VirtualizedFileDiff<LAnnotation>(
+      const instance = new VirtualizedFileDiff<LAnnotation, Caret>(
         this.createDiffOptions(input.id),
         this,
         itemMetrics,
-        this.workerManager,
-        this.isContainerManaged
+        this.workerManager
       );
       return {
         type: 'diff',
@@ -1453,15 +2547,14 @@ export class CodeView<LAnnotation = undefined> {
         element: undefined,
         renderedOptionsRevision: this.renderOptionsRevision,
         instance,
-      } satisfies CodeViewDiffItemContext<LAnnotation>;
+      } satisfies CodeViewDiffItemContext<LAnnotation, Caret>;
     }
 
-    const instance = new VirtualizedFile<LAnnotation>(
+    const instance = new VirtualizedFile<LAnnotation, Caret>(
       this.createFileOptions(input.id),
       this,
       itemMetrics,
-      this.workerManager,
-      this.isContainerManaged
+      this.workerManager
     );
     return {
       type: 'file',
@@ -1473,7 +2566,7 @@ export class CodeView<LAnnotation = undefined> {
       element: undefined,
       renderedOptionsRevision: this.renderOptionsRevision,
       instance,
-    } satisfies CodeViewFileItemContext<LAnnotation>;
+    } satisfies CodeViewFileItemContext<LAnnotation, Caret>;
   }
 
   private applySelectedLines(
@@ -1513,14 +2606,298 @@ export class CodeView<LAnnotation = undefined> {
     const item = this.idToItem.get(this.selectedLines.id);
     if (item == null) {
       this.selectedLines = null;
+      this.options.onSelectedLinesChange?.(null);
       return;
     }
 
     item.instance.setSelectedLines(this.selectedLines.range, { notify: false });
   }
 
+  // Collapsing an edited item suspends editing until it expands again.
+  /** @internal Public for internal classes to utilize. */
+  public isItemInEditMode(
+    item: CodeViewContextItem<LAnnotation, Caret>
+  ): boolean {
+    return item.item.edit === true && item.item.collapsed !== true;
+  }
+
+  /**
+   * Lazily create and attach the editor for a mounted edit-mode item. Called
+   * from the render loop so every mounted item passes through it: fresh
+   * mounts, remounts after virtualization released the item, and items whose
+   * edit flag was just turned on. Editors persist across unmounts, so a
+   * remounted item resumes its existing editor and retained document; the
+   * instance retains its private session model so the remount
+   * paints the edited text without changing the host input.
+   */
+  private attachItemEditor(
+    item: CodeViewContextItem<LAnnotation, Caret>
+  ): void {
+    const { id } = item.item;
+    const { createEditor } = this.options;
+    if (
+      item.element == null ||
+      this.attachedEditors.has(id) ||
+      !this.isItemInEditMode(item)
+    ) {
+      return;
+    }
+
+    const record = this.itemEditors.get(id);
+    let createdEditor: CodeViewEditor<LAnnotation, Caret> | undefined;
+    try {
+      if (record == null && !item.instance.isReadyToEdit()) {
+        void item.instance.__prepareForEditing();
+        return;
+      }
+      if (record == null) {
+        assertEditorFactory(createEditor);
+        const state = getItemOptionsState(item.instance.options);
+        if (state == null) {
+          throw new Error(
+            'CodeView.attachItemEditor: instance options are missing their state'
+          );
+        }
+        // The onChange closure resolves the owning item through the options
+        // state's current id (not the id captured here) so updateItemId
+        // renames keep it pointed at the right item. It also reads the change
+        // callback off this.options at invocation time so later setOptions
+        // swaps aren't stranded on the callback captured at creation.
+        const onChange = (
+          event: EditorChangeEvent<EditorType, LAnnotation, Caret>
+        ) => {
+          const latest = this.idToItem.get(state.id);
+          if (latest == null) {
+            return;
+          }
+          this.search.rescanItem(state.id);
+          this.options.onItemEditChange?.(event, latest.item);
+        };
+        const onFocus = () => {
+          this.focusedEditor = state;
+          this.search.followItem(state.id);
+        };
+        const onBlur = () => {
+          if (this.focusedEditor === state) {
+            this.focusedEditor = undefined;
+          }
+        };
+        const onRender = () => {
+          this.search.editorRendered(state.id);
+        };
+        const editStateKey = this.options.getEditStateKey?.(item.item);
+        if (item.type === 'diff') {
+          const editor = createEditor(
+            'file-diff',
+            { onChange, onFocus, onBlur, onRender, searchPanel: 'host' },
+            editStateKey
+          );
+          createdEditor = editor;
+          this.itemEditors.set(id, {
+            editor,
+            state,
+            dispose: editor.edit(item.instance),
+          });
+        } else {
+          const editor = createEditor(
+            'file',
+            { onChange, onFocus, onBlur, onRender, searchPanel: 'host' },
+            editStateKey
+          );
+          createdEditor = editor;
+          this.itemEditors.set(id, {
+            editor,
+            state,
+            dispose: editor.edit(item.instance),
+          });
+        }
+      } else if (item.type === 'diff') {
+        const editor = record.editor as Editor<'file-diff', LAnnotation, Caret>;
+        record.dispose = editor.edit(item.instance);
+      } else {
+        const editor = record.editor as Editor<'file', LAnnotation, Caret>;
+        record.dispose = editor.edit(item.instance);
+      }
+      this.attachedEditors.add(id);
+    } catch (error) {
+      // A newly-created editor that failed to attach is cleaned up; an
+      // existing editor keeps its record and session for the next attempt.
+      createdEditor?.cleanUp();
+      // A render-time factory or attachment error aborts the frame before its
+      // range is committed, so release this item immediately instead of
+      // leaving an untracked async render behind.
+      this.releaseRenderedItem(item);
+      throw error;
+    }
+  }
+
+  /**
+   * Reconcile the editors CodeView is holding: complete sessions for items
+   * whose edit turned off or that were removed, and suspend sessions for
+   * collapsed items (the editor tears down, the record and the instance's
+   * session stay for the next expand). Attachment happens in the render loop
+   * via attachItemEditor.
+   */
+  private syncItemEditors(
+    removedItems?: Readonly<CodeViewItemMap<LAnnotation, Caret>>
+  ): void {
+    if (this.itemEditors.size === 0) {
+      return;
+    }
+
+    const completions: CodeViewItemEditorRecord<LAnnotation, Caret>[] = [];
+    for (const [id, record] of this.itemEditors) {
+      const item = this.idToItem.get(id);
+      const removedItem = removedItems?.get(id);
+      if (removedItem == null && item != null) {
+        const { edit = false, collapsed = false } = item.item;
+        if (edit) {
+          // Collapse suspends editor rendering. Keep its component association,
+          // document, and undo history for expansion; DOM-backed state resets.
+          if (collapsed && this.attachedEditors.delete(id)) {
+            record.editor.cleanUp('recycle');
+          }
+          continue;
+        }
+        // edit is off: the session completes below.
+      } else if (removedItem != null) {
+        // The item is gone from idToItem; leave it on the shared options
+        // state for the completion adapter.
+        record.state.removedItem = removedItem.item;
+      }
+      // If we get here, it means the edit session is over and we need to queue
+      // up completion
+      this.itemEditors.delete(id);
+      this.attachedEditors.delete(id);
+      completions.push(record);
+    }
+    if (completions.length === 0) {
+      return;
+    }
+
+    // dispose() runs onItemEditComplete, and that handler may call
+    // updateItem/setItems, so it must not run while iterating itemEditors
+    // above. If a handler throws, the other sessions still complete and the
+    // first error rethrows at the end.
+    let failed = false;
+    let failure: unknown;
+    for (const record of completions) {
+      try {
+        record.dispose();
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+      }
+      // Settling rerendered the instance with whatever the session decided;
+      // its height may have changed.
+      const item = this.idToItem.get(record.state.id);
+      if (item != null) {
+        this.markItemLayoutDirty(item);
+      }
+    }
+    this.render();
+    if (failed) {
+      throw failure;
+    }
+  }
+
+  // The item a completion event belongs to: the live record when the item
+  // still exists, or the removal-time record left on the options state.
+  private requireItemFromState(
+    state: CodeViewItemOptionsState<LAnnotation>
+  ): CodeViewItem<LAnnotation> {
+    const item = this.idToItem.get(state.id)?.item ?? state.removedItem;
+    if (item == null) {
+      throw new Error(
+        `CodeView.onItemEditComplete: unknown item "${state.id}"`
+      );
+    }
+    return item;
+  }
+
+  /**
+   * Item-instance `onEditComplete` adapter for file items: builds the
+   * accepted next item, hands it to `onItemEditComplete` alongside the event
+   * and the owning item, and translates the identity of the returned item to
+   * the component return contract.
+   */
+  private completeFileItemEdit(
+    state: CodeViewItemOptionsState<LAnnotation>,
+    event: FileEditCompleteEvent<LAnnotation, Caret>
+  ): EditCompletionDecision {
+    const item = this.requireItemFromState(state);
+    if (item.type !== 'file') {
+      throw new Error(
+        `CodeView.onItemEditComplete: item "${state.id}" is not a file item`
+      );
+    }
+    const nextItem: CodeViewFileItem<LAnnotation> = {
+      ...item,
+      file: event.file,
+      annotations: event.lineAnnotations,
+      edit: false,
+      version: (item.version ?? 0) + 1,
+    };
+    const decision =
+      this.options.onItemEditComplete?.(event, item, nextItem) ?? 'reject';
+    if (decision === 'reject') {
+      return 'reject';
+    }
+    if (this.idToItem.has(item.id)) {
+      // The accepted item goes through the normal update path; updateItem
+      // only queues its render, so nothing paints mid-settle. A removed
+      // item's acceptance is recorded by the settle but never reinserted.
+      this.updateItem(nextItem);
+    }
+    return 'accept';
+  }
+
+  /**
+   * Item-instance `onEditComplete` adapter for diff items; see
+   * completeFileItemEdit.
+   */
+  private completeDiffItemEdit(
+    state: CodeViewItemOptionsState<LAnnotation>,
+    event: FileDiffEditCompleteEvent<LAnnotation, Caret>
+  ): EditCompletionDecision {
+    const item = this.requireItemFromState(state);
+    if (item.type !== 'diff') {
+      throw new Error(
+        `CodeView.onItemEditComplete: item "${state.id}" is not a diff item`
+      );
+    }
+    const nextItem: CodeViewDiffItem<LAnnotation> = {
+      ...item,
+      fileDiff: event.fileDiff,
+      annotations: event.lineAnnotations,
+      edit: false,
+      version: (item.version ?? 0) + 1,
+    };
+    const decision =
+      this.options.onItemEditComplete?.(event, item, nextItem) ?? 'reject';
+    if (decision === 'reject') {
+      return 'reject';
+    }
+    if (this.idToItem.has(item.id)) {
+      // The accepted item goes through the normal update path; updateItem
+      // only queues its render, so nothing paints mid-settle. A removed
+      // item's acceptance is recorded by the settle but never reinserted.
+      this.updateItem(nextItem);
+    }
+    return 'accept';
+  }
+
   private renamePendingScrollTarget(oldId: string, newId: string): void {
     const { pendingScrollTarget } = this;
+    if (pendingScrollTarget?.type === 'anchor') {
+      const { anchor } = pendingScrollTarget;
+      if (anchor.type !== 'position' && anchor.id === oldId) {
+        anchor.id = newId;
+      }
+      return;
+    }
     if (
       pendingScrollTarget == null ||
       pendingScrollTarget.type === 'position' ||
@@ -1532,9 +2909,14 @@ export class CodeView<LAnnotation = undefined> {
     this.pendingScrollTarget = { ...pendingScrollTarget, id: newId };
   }
 
-  private renamePendingLayoutAnchor(oldId: string, newId: string): void {
-    if (this.pendingLayoutAnchor?.id === oldId) {
-      this.pendingLayoutAnchor.id = newId;
+  private renamePendingAnchors(oldId: string, newId: string): void {
+    for (const anchor of [
+      this.pendingLayoutAnchor,
+      this.pendingInitialScroll,
+    ]) {
+      if (anchor != null && anchor.type !== 'position' && anchor.id === oldId) {
+        anchor.id = newId;
+      }
     }
   }
 
@@ -1542,29 +2924,42 @@ export class CodeView<LAnnotation = undefined> {
   // answer current option reads for the item instance that keeps them for its
   // lifetime. The accessors live on per-CodeView prototypes so large viewers do
   // not allocate the full option surface for every file or diff item.
-  private createFileOptionsPrototype(): FileOptions<LAnnotation> {
-    const prototype = {} as FileOptions<LAnnotation>;
+  private createFileOptionsPrototype(): FileOptions<LAnnotation, Caret> {
+    const prototype = {} as FileOptions<LAnnotation, Caret>;
 
     for (const key of CODE_VIEW_FILE_OPTION_KEYS) {
-      defineItemOption<FileOptions<LAnnotation>, CodeViewFileOptionKeys>(
+      defineItemOption<FileOptions<LAnnotation, Caret>, CodeViewFileOptionKeys>(
         prototype,
         key,
         () => this.options[key]
       );
     }
 
+    // Mapped options: served from CodeView-level names or per-item state
+    // that the plain pass-through loop cannot express.
     defineItemOption(
       prototype,
       'stickyHeader',
       () => this.options.stickyHeaders
     );
-    defineItemOption(
-      prototype,
-      'collapsed',
-      (receiver) =>
-        this.getItemOptions(getItemOptionsState(receiver), 'file')?.item
-          .collapsed === true
-    );
+    defineItemOption(prototype, 'collapsed', (receiver) => {
+      const state = getItemOptionsState(receiver);
+      if (state == null) {
+        return undefined;
+      }
+      return this.getItemOptions(state, 'file')?.item.collapsed;
+    });
+    defineItemOption(prototype, 'onEditComplete', (receiver) => {
+      if (this.options.onItemEditComplete == null) {
+        return undefined;
+      }
+      const state = getItemOptionsState(receiver);
+      if (state == null) {
+        return undefined;
+      }
+      return (event: FileEditCompleteEvent<LAnnotation, Caret>) =>
+        this.completeFileItemEdit(state, event);
+    });
 
     for (const key of CODE_VIEW_SHARED_CALLBACK_KEYS) {
       this.defineItemSharedCallback(prototype, 'file', key);
@@ -1576,17 +2971,18 @@ export class CodeView<LAnnotation = undefined> {
     return prototype;
   }
 
-  private createDiffOptionsPrototype(): FileDiffOptions<LAnnotation> {
-    const prototype = {} as FileDiffOptions<LAnnotation>;
+  private createDiffOptionsPrototype(): FileDiffOptions<LAnnotation, Caret> {
+    const prototype = {} as FileDiffOptions<LAnnotation, Caret>;
 
     for (const key of CODE_VIEW_DIFF_OPTION_KEYS) {
-      defineItemOption<FileDiffOptions<LAnnotation>, CodeViewDiffOptionKeys>(
-        prototype,
-        key,
-        () => this.options[key]
-      );
+      defineItemOption<
+        FileDiffOptions<LAnnotation, Caret>,
+        CodeViewDiffOptionKeys
+      >(prototype, key, () => this.options[key]);
     }
 
+    // Mapped options: served from CodeView-level names or per-item state
+    // that the plain pass-through loop cannot express.
     defineItemOption(
       prototype,
       'stickyHeader',
@@ -1597,13 +2993,24 @@ export class CodeView<LAnnotation = undefined> {
       'hunkSeparators',
       () => this.options.hunkSeparators
     );
-    defineItemOption(
-      prototype,
-      'collapsed',
-      (receiver) =>
-        this.getItemOptions(getItemOptionsState(receiver), 'diff')?.item
-          .collapsed === true
-    );
+    defineItemOption(prototype, 'collapsed', (receiver) => {
+      const state = getItemOptionsState(receiver);
+      if (state == null) {
+        return undefined;
+      }
+      return this.getItemOptions(state, 'diff')?.item.collapsed;
+    });
+    defineItemOption(prototype, 'onEditComplete', (receiver) => {
+      if (this.options.onItemEditComplete == null) {
+        return undefined;
+      }
+      const state = getItemOptionsState(receiver);
+      if (state == null) {
+        return undefined;
+      }
+      return (event: FileDiffEditCompleteEvent<LAnnotation, Caret>) =>
+        this.completeDiffItemEdit(state, event);
+    });
 
     for (const key of CODE_VIEW_SHARED_CALLBACK_KEYS) {
       this.defineItemSharedCallback(prototype, 'diff', key);
@@ -1615,26 +3022,28 @@ export class CodeView<LAnnotation = undefined> {
     return prototype;
   }
 
-  private createFileOptions(id: string): FileOptions<LAnnotation> {
+  private createFileOptions(id: string): FileOptions<LAnnotation, Caret> {
     // The per-item options object intentionally owns only hidden state. All
     // public option reads fall through to the shared prototype above.
-    const options = Object.create(
-      this.fileOptionsPrototype
-    ) as FileOptions<LAnnotation>;
-    const state: CodeViewItemOptionsState = {
+    const options = Object.create(this.fileOptionsPrototype) as FileOptions<
+      LAnnotation,
+      Caret
+    >;
+    const state: CodeViewItemOptionsState<LAnnotation> = {
       id,
     };
     defineOptionsState(options, state);
     return options;
   }
 
-  private createDiffOptions(id: string): FileDiffOptions<LAnnotation> {
+  private createDiffOptions(id: string): FileDiffOptions<LAnnotation, Caret> {
     // The per-item options object intentionally owns only hidden state. All
     // public option reads fall through to the shared prototype above.
-    const options = Object.create(
-      this.diffOptionsPrototype
-    ) as FileDiffOptions<LAnnotation>;
-    const state: CodeViewItemOptionsState = {
+    const options = Object.create(this.diffOptionsPrototype) as FileDiffOptions<
+      LAnnotation,
+      Caret
+    >;
+    const state: CodeViewItemOptionsState<LAnnotation> = {
       id,
     };
     defineOptionsState(options, state);
@@ -1642,53 +3051,62 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   private updateItemOptionsId(
-    options: FileOptions<LAnnotation> | FileDiffOptions<LAnnotation>,
+    options:
+      | FileOptions<LAnnotation, Caret>
+      | FileDiffOptions<LAnnotation, Caret>,
     id: string
   ): void {
-    getItemOptionsState(options).id = id;
+    const state = getItemOptionsState(options);
+    if (state == null) {
+      throw new Error(`CodeView.updateItemOptionsId: No valid state`);
+    }
+    state.id = id;
   }
 
   private getItemOptions<TMode extends CodeViewMode>(
-    state: CodeViewItemOptionsState,
+    state: CodeViewItemOptionsState<LAnnotation>,
     mode: TMode
-  ): CodeViewModeItemContext<LAnnotation, TMode> | undefined {
+  ): CodeViewModeItemContext<LAnnotation, Caret, TMode> | undefined {
     const item = this.idToItem.get(state.id);
     if (item == null || item.type !== mode) {
       return undefined;
     }
-    return item as CodeViewModeItemContext<LAnnotation, TMode>;
+    return item as CodeViewModeItemContext<LAnnotation, Caret, TMode>;
   }
 
   private defineItemSharedCallback<
     TMode extends CodeViewMode,
     TKey extends CodeViewSharedCallbackKeys,
   >(
-    options: CodeViewModeOptions<LAnnotation, TMode>,
+    options: CodeViewModeOptions<LAnnotation, Caret, TMode>,
     mode: TMode,
     key: TKey
   ): void {
     defineItemOption(
       options as Record<
         TKey,
-        CodeViewModeOptions<LAnnotation, TMode>[TKey] | undefined
+        CodeViewModeOptions<LAnnotation, Caret, TMode>[TKey] | undefined
       >,
       key,
       (receiver) => {
         const current = this.options[key] as
-          | CodeViewModeOptionCallback<LAnnotation, TMode, TKey>
+          | CodeViewModeOptionCallback<LAnnotation, Caret, TMode, TKey>
           | undefined;
         if (current == null) {
           return undefined;
         }
 
         const state = getItemOptionsState(
-          receiver as CodeViewModeOptions<LAnnotation, TMode>
+          receiver as CodeViewModeOptions<LAnnotation, Caret, TMode>
         );
+        if (state == null) {
+          return undefined;
+        }
         // Allocate wrapper storage only once a callback option is actually
         // observed. Most large CodeViews never read these callback properties.
         const callbackCache = (state.callbackCache ??= {});
         let wrapped = callbackCache[key] as
-          | CodeViewModeOptions<LAnnotation, TMode>[TKey]
+          | CodeViewModeOptions<LAnnotation, Caret, TMode>[TKey]
           | undefined;
         if (wrapped == null) {
           wrapped = ((...args: unknown[]) => {
@@ -1697,12 +3115,17 @@ export class CodeView<LAnnotation = undefined> {
               return undefined;
             }
             const callback = this.options[key] as
-              | CodeViewModeInternalOptionCallback<LAnnotation, TMode, TKey>
+              | CodeViewModeInternalOptionCallback<
+                  LAnnotation,
+                  Caret,
+                  TMode,
+                  TKey
+                >
               | undefined;
             return (
               callback as ((...callbackArgs: unknown[]) => unknown) | undefined
             )?.(...args, latest);
-          }) as CodeViewModeOptions<LAnnotation, TMode>[TKey];
+          }) as CodeViewModeOptions<LAnnotation, Caret, TMode>[TKey];
 
           callbackCache[key] = wrapped;
         }
@@ -1716,33 +3139,32 @@ export class CodeView<LAnnotation = undefined> {
     TMode extends CodeViewMode,
     TKey extends CodeViewSelectionCallbackKeys,
   >(
-    options: CodeViewModeOptions<LAnnotation, TMode>,
+    options: CodeViewModeOptions<LAnnotation, Caret, TMode>,
     mode: TMode,
     key: TKey
   ): void {
     defineItemOption(
       options as Record<
         TKey,
-        CodeViewModeOptions<LAnnotation, TMode>[TKey] | undefined
+        CodeViewModeOptions<LAnnotation, Caret, TMode>[TKey] | undefined
       >,
       key,
       (receiver) => {
-        if (this.options.enableLineSelection !== true) {
+        const state = getItemOptionsState(
+          receiver as CodeViewModeOptions<LAnnotation, Caret, TMode>
+        );
+        if (state == null) {
           return undefined;
         }
-
-        const state = getItemOptionsState(
-          receiver as CodeViewModeOptions<LAnnotation, TMode>
-        );
         // Selection callbacks also use the per-item lazy cache. The wrapper
         // owns CodeView selection synchronization and then delegates to the
         // latest user callback, if one exists.
         const callbackCache = (state.callbackCache ??= {});
         let wrapped = callbackCache[key] as
-          | CodeViewModeOptions<LAnnotation, TMode>[TKey]
+          | CodeViewModeOptions<LAnnotation, Caret, TMode>[TKey]
           | undefined;
         if (wrapped == null) {
-          wrapped = ((range: SelectedLineRange | null) => {
+          wrapped = (range: SelectedLineRange | null) => {
             const latest = this.getItemOptions(state, mode);
             if (latest == null) {
               return undefined;
@@ -1761,11 +3183,11 @@ export class CodeView<LAnnotation = undefined> {
             const callback = this.options[key] as
               | ((
                   nextRange: SelectedLineRange | null,
-                  context: CodeViewModeItemContext<LAnnotation, TMode>
+                  context: CodeViewModeItemContext<LAnnotation, Caret, TMode>
                 ) => unknown)
               | undefined;
             return callback?.(range, latest);
-          }) as CodeViewModeOptions<LAnnotation, TMode>[TKey];
+          };
 
           callbackCache[key] = wrapped;
         }
@@ -1789,7 +3211,9 @@ export class CodeView<LAnnotation = undefined> {
    * Each record carries its current array index so this stays O(1) even when
    * the viewer holds a very large number of items.
    */
-  private markItemLayoutDirty(item: CodeViewContextItem<LAnnotation>): void {
+  private markItemLayoutDirty(
+    item: CodeViewContextItem<LAnnotation, Caret>
+  ): void {
     if (this.items[item.index] !== item) {
       throw new Error(
         `CodeView.markItemLayoutDirty: unknown item id "${item.item.id}"`
@@ -1853,18 +3277,22 @@ export class CodeView<LAnnotation = undefined> {
    * records, rebuilds the lookup maps, and marks layout dirty whenever order,
    * membership, or versioned item data changes.
    */
-  private reconcileItems(items: readonly CodeViewItem<LAnnotation>[]): void {
+  private reconcileItems(
+    items: readonly CodeViewItem<LAnnotation>[]
+  ): Readonly<CodeViewItemMap<LAnnotation, Caret>> | undefined {
     const { items: previousItems, idToItem: previousById } = this;
     const removedItems = new Set(previousItems);
-    const nextItems: CodeViewContextItem<LAnnotation>[] = [];
+    const nextItems: CodeViewContextItem<LAnnotation, Caret>[] = [];
     const nextIdToItem: Map<
       string,
-      CodeViewContextItem<LAnnotation>
+      CodeViewContextItem<LAnnotation, Caret>
     > = new Map();
     const nextInstanceToItem: Map<
-      VirtualizedFileDiff<LAnnotation> | VirtualizedFile<LAnnotation>,
-      CodeViewContextItem<LAnnotation>
+      | VirtualizedFileDiff<LAnnotation, Caret>
+      | VirtualizedFile<LAnnotation, Caret>,
+      CodeViewContextItem<LAnnotation, Caret>
     > = new Map();
+    const removedItemsById: CodeViewItemMap<LAnnotation, Caret> = new Map();
     let firstDirtyIndex: number | undefined;
 
     for (let index = 0; index < items.length; index++) {
@@ -1902,18 +3330,24 @@ export class CodeView<LAnnotation = undefined> {
       nextInstanceToItem.set(item.instance, item);
     }
 
+    if (firstDirtyIndex == null) {
+      if (removedItems.size === 0) {
+        return undefined;
+      }
+      firstDirtyIndex = Math.max(nextItems.length - 1, 0);
+    }
+
+    this.capturePendingLayoutAnchor(nextIdToItem);
+
     for (let index = 0; index < previousItems.length; index++) {
       const removedItem = previousItems[index];
       if (removedItem == null || !removedItems.has(removedItem)) {
         continue;
       }
+      removedItemsById.set(removedItem.item.id, removedItem);
       this.releaseRenderedItem(removedItem);
       const dirtyIndex = Math.max(nextItems.length - 1, 0);
       firstDirtyIndex = Math.min(firstDirtyIndex ?? dirtyIndex, dirtyIndex);
-    }
-
-    if (firstDirtyIndex == null) {
-      return;
     }
 
     this.items = nextItems;
@@ -1929,6 +3363,7 @@ export class CodeView<LAnnotation = undefined> {
     this.markLayoutDirtyFromIndex(firstDirtyIndex);
     this.scrollDirty = true;
     this.render();
+    return removedItemsById.size > 0 ? removedItemsById : undefined;
   }
 
   /**
@@ -1938,7 +3373,7 @@ export class CodeView<LAnnotation = undefined> {
    * intentionally publishes a newer version.
    */
   private syncItemRecord(
-    item: CodeViewContextItem<LAnnotation>,
+    item: CodeViewContextItem<LAnnotation, Caret>,
     nextItem: CodeViewItem<LAnnotation>
   ): boolean {
     if (item.type !== nextItem.type) {
@@ -1959,8 +3394,15 @@ export class CodeView<LAnnotation = undefined> {
 
   private getMaxScrollTopForHeight(scrollHeight: number): number {
     const { paddingBottom, paddingTop } = this.getLayout();
+    // The header/footer hosts live in `root` outside `container`, so they add to
+    // the real scrollable range on top of the items + padding.
     return Math.max(
-      paddingTop + scrollHeight + paddingBottom - this.getHeight(),
+      paddingTop +
+        this.header.height +
+        scrollHeight +
+        this.footer.height +
+        paddingBottom -
+        this.getHeight(),
       0
     );
   }
@@ -1970,12 +3412,15 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   private shouldRebaseScroll(): boolean {
-    return this.getMaxScrollTop() > SCROLL_REBASE_THRESHOLD;
+    return this.getMaxScrollTop() > this.scrollRebaseConfig.threshold;
   }
 
   private getPagedScrollHeight(): number {
     return this.shouldRebaseScroll()
-      ? Math.min(this.getScrollHeight(), SCROLL_REBASE_CONTAINER_HEIGHT)
+      ? Math.min(
+          this.getScrollHeight(),
+          this.scrollRebaseConfig.containerHeight
+        )
       : this.getScrollHeight();
   }
 
@@ -2038,16 +3483,17 @@ export class CodeView<LAnnotation = undefined> {
       };
     }
 
-    const currentPageOffset = this.clampScrollPageOffset(this.scrollPageOffset);
+    const { scrollPageOffset, scrollRebaseConfig } = this;
+    const currentPageOffset = this.clampScrollPageOffset(scrollPageOffset);
 
     const pagedScrollTop = logicalScrollTop - currentPageOffset;
     const pagedMaxScrollTop = this.getMaxPagedScrollTop();
     const maxRebaseOffset = this.getMaxScrollPageOffset();
     const shouldMoveDown =
-      pagedScrollTop > SCROLL_REBASE_THRESHOLD &&
+      pagedScrollTop > scrollRebaseConfig.threshold &&
       currentPageOffset < maxRebaseOffset;
     const shouldMoveUp =
-      pagedScrollTop < SCROLL_REBASE_TRIGGER_TOP && currentPageOffset > 0;
+      pagedScrollTop < scrollRebaseConfig.triggerTop && currentPageOffset > 0;
 
     if (
       pagedScrollTop < 0 ||
@@ -2058,8 +3504,8 @@ export class CodeView<LAnnotation = undefined> {
       const nextWindow = this.resolveScrollPageWindow(
         logicalScrollTop,
         shouldMoveUp
-          ? Math.min(SCROLL_REBASE_TARGET_BOTTOM, pagedMaxScrollTop)
-          : SCROLL_REBASE_TARGET_TOP
+          ? Math.min(scrollRebaseConfig.targetBottom, pagedMaxScrollTop)
+          : scrollRebaseConfig.targetTop
       );
       return nextWindow;
     }
@@ -2088,14 +3534,16 @@ export class CodeView<LAnnotation = undefined> {
     return Math.max(logicalTop - this.scrollPageOffset, 0);
   }
 
-  private getStickyHeaderOffset(): number {
+  /** @internal Public for internal classes to utilize. */
+  public getStickyHeaderOffset(): number {
     return this.options.stickyHeaders === true &&
       this.options.disableFileHeader !== true
       ? this.itemMetricsCache.diffHeaderHeight
       : 0;
   }
 
-  private getScrollTargetRect(
+  /** @internal Public for internal classes to utilize. */
+  public getScrollTargetRect(
     target:
       | CodeViewItemScrollTarget
       | CodeViewLineScrollTarget
@@ -2155,7 +3603,7 @@ export class CodeView<LAnnotation = undefined> {
     // Determine a stable scrollTo target for `nearest` alignment. This is to
     // ensure that we don't experience any scroll bouncing
     const offset = target.offset ?? 0;
-    const targetTop = this.getLayout().paddingTop + rect.top;
+    const targetTop = this.getItemTopOffset() + rect.top;
     const targetBottom = targetTop + rect.height;
     const currentTop = this.getScrollTop();
     const visibleTop =
@@ -2164,14 +3612,20 @@ export class CodeView<LAnnotation = undefined> {
         ? this.getStickyHeaderOffset()
         : 0);
     const visibleBottom = currentTop + this.getHeight();
+    // For certain alignment scenarios, if the target is already visible, then
+    // we should just attempt to hold it in place
+    const holdInPlace: PendingScrollTarget = {
+      ...target,
+      align: 'start',
+      offset: targetTop - visibleTop,
+    };
 
-    // If the item is spanning beyond the full viewport,
-    // do nothing as it's already in view
+    // If the item is spanning beyond the full viewport, it's already in view
     if (
       targetTop - offset <= visibleTop &&
       targetBottom + offset >= visibleBottom
     ) {
-      return undefined;
+      return holdInPlace;
     }
 
     // Let's use the top as the target
@@ -2184,8 +3638,8 @@ export class CodeView<LAnnotation = undefined> {
       return { ...target, align: 'end' };
     }
 
-    // The element is already in view, nothing to do.
-    return undefined;
+    // The element is already in view
+    return holdInPlace;
   }
 
   /**
@@ -2196,6 +3650,9 @@ export class CodeView<LAnnotation = undefined> {
   private resolveScrollTargetTop(
     target: PendingScrollTarget
   ): number | undefined {
+    if (target.type === 'anchor') {
+      return this.resolveAnchoredScrollTop(target.anchor);
+    }
     if (target.type === 'position') {
       const clampedPosition = this.clampScrollTop(target.position);
       return clampedPosition !== target.position
@@ -2241,7 +3698,10 @@ export class CodeView<LAnnotation = undefined> {
       );
     }
 
-    const linePosition = this.getLineScrollPosition(item, target);
+    const linePosition =
+      (target.searchMatch === true
+        ? this.search.state.currentPosition
+        : undefined) ?? this.getLineScrollPosition(item, target);
     if (linePosition == null) {
       console.warn(
         `CodeView.scrollTo: unable to resolve line ${target.lineNumber} for item "${target.id}"`
@@ -2274,7 +3734,10 @@ export class CodeView<LAnnotation = undefined> {
     offset = 0,
     stickyOffset = 0
   ): number {
-    targetTop += this.getLayout().paddingTop;
+    // targetTop is item-space (0 = first item's top); shift it into absolute
+    // scroll coordinates. getItemTopOffset includes the header height, so
+    // scrolling to an item/line lands correctly when a header is present.
+    targetTop += this.getItemTopOffset();
     const viewportHeight = this.getHeight();
     // If the item + offset is bigger than the viewport, we'll fall back to
     // 'start'
@@ -2289,7 +3752,7 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   private getLineScrollPosition(
-    item: CodeViewContextItem<LAnnotation>,
+    item: CodeViewContextItem<LAnnotation, Caret>,
     target: CodeViewLineScrollTarget
   ): LineScrollPosition | undefined {
     if (item.type === 'diff') {
@@ -2300,7 +3763,7 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   private getRangeScrollPosition(
-    item: CodeViewContextItem<LAnnotation>,
+    item: CodeViewContextItem<LAnnotation, Caret>,
     target: CodeViewRangeScrollTarget
   ): LineScrollPosition | undefined {
     const { range } = target;
@@ -2399,6 +3862,7 @@ export class CodeView<LAnnotation = undefined> {
     if (destination == null) {
       this.pendingScrollTarget = undefined;
       this.scrollAnimation = undefined;
+      this.finishPendingScroll('cancelled');
       return undefined;
     }
     const animation = this.scrollAnimation;
@@ -2434,9 +3898,30 @@ export class CodeView<LAnnotation = undefined> {
   private computeRenderRangeAndEmit = (
     timestamp: number = performance.now()
   ): void => {
-    if (CodeView.__STOP || this.container == null) {
+    if (
+      (typeof process !== 'undefined' &&
+        process.env.NODE_ENV === 'development' &&
+        CodeView.__STOP) ||
+      this.container == null
+    ) {
       return;
     }
+    this.workerManager?.initializeIfNeeded();
+    // Plain rows only need the local theme. Workers highlight in the
+    // background and their results rerender items through instanceChanged().
+    if (!this.isSharedHighlighterReady()) {
+      return;
+    }
+
+    if (!this.hasLayout()) {
+      // A brief hide and show can go unreported. Recheck once next frame.
+      if (this.rootHasBox === true) {
+        this.rootHasBox = undefined;
+        this.render();
+      }
+      return;
+    }
+    this.rootHasBox = true;
 
     // Read the current viewport and logical scroll position before making DOM
     // mutations, then capture an anchor that can survive layout recalculation.
@@ -2452,7 +3937,8 @@ export class CodeView<LAnnotation = undefined> {
     // else we'll get invalid anchor reference data.  If we have a
     // pendingLayoutAnchor it will just grab that for us instead of attempting
     // to compute one
-    let scrollAnchor = this.getScrollAnchor(scrollTopAfterLayout);
+    let scrollAnchor: ScrollAnchor | undefined =
+      this.getScrollAnchor(scrollTopAfterLayout);
 
     // If any item marked itself as difty, we should re-compute everything
     // after it and then force a new scroll top correction if we aren't already
@@ -2460,6 +3946,15 @@ export class CodeView<LAnnotation = undefined> {
       this.recomputeLayout(this.layoutDirtyIndex, this.pendingLayoutReset);
       this.layoutDirtyIndex = undefined;
       this.pendingLayoutReset = undefined;
+      computeScrollCorrection = true;
+    }
+
+    // Apply the initial scroll before choosing which rows to render.
+    const initial = this.getReadyInitialScroll();
+    if (initial != null) {
+      this.pendingInitialScroll = undefined;
+      this.pendingLayoutAnchor = undefined;
+      scrollAnchor = this.getRestoreAnchor(initial);
       computeScrollCorrection = true;
     }
 
@@ -2487,6 +3982,8 @@ export class CodeView<LAnnotation = undefined> {
       scrollTopAfterLayout = this.clampScrollTop(scrollTopAfterLayout);
       this.syncContainerHeight();
     }
+
+    this.search.flushMatches();
 
     // Resolve the logical scrollTop this render frame should target. The paged
     // root scrollTop is derived later only if the scaffold needs to move.
@@ -2516,7 +4013,9 @@ export class CodeView<LAnnotation = undefined> {
     // Compute the projected logical window, then synchronize the paged scroll
     // scaffold before mutating rendered items.
     this.windowSpecs = createWindowFromScrollPosition({
-      scrollTop: targetScrollTop,
+      // The window is in item-space (0 = first item's top); subtract the header so
+      // a tall header can't desync which items fall inside the render window.
+      scrollTop: targetScrollTop - this.header.height,
       height: viewportHeight,
       scrollHeight: this.getScrollHeight(),
       fitPerfectly,
@@ -2539,25 +4038,20 @@ export class CodeView<LAnnotation = undefined> {
     // Reconcile the currently mounted DOM against the new projected render
     // window, cleaning up any elements that are no longer visible.
     const { top, bottom } = this.windowSpecs;
-    const { firstIndex, lastIndex } = this.renderState;
-    if (firstIndex >= 0) {
-      for (let index = firstIndex; index <= lastIndex; index++) {
-        const item = this.items[index];
-        if (item == null) {
-          throw new Error(
-            `CodeView.computeRenderRangeAndEmit: No item at index: ${index}`
-          );
-        }
-        const isVisible = item.top > top - item.height && item.top <= bottom;
-        // If not visible, we should unmount it and clean it up
-        if (!isVisible) {
-          this.releaseRenderedItem(item);
-        }
+    for (const item of this.mountedItems) {
+      // If not visible... release the item
+      if (!(item.top > top - item.height && item.top <= bottom)) {
+        this.releaseRenderedItem(item);
       }
     }
 
+    // Mount/unmount/re-populate the header/footer hosts in the same DOM-mutation
+    // window as the items, after the scroll anchor was captured above and before
+    // the post-render anchor resolve below.
+    const hostsChanged = this.reconcileHeaderFooterHosts();
+
     let prevElement: HTMLElement | undefined;
-    const updatedItems = new Set<CodeViewContextItem<LAnnotation>>();
+    const updatedItems = new Set<CodeViewContextItem<LAnnotation, Caret>>();
     const startingIndex = this.findFirstVisibleIndex(top);
     const lastRenderedIndex = this.findLastVisibleIndex(bottom);
 
@@ -2575,9 +4069,10 @@ export class CodeView<LAnnotation = undefined> {
       // for it and render it
       if (item.element == null) {
         item.element = this.acquireElement();
+        this.mountedItems.add(item);
         syncRenderedItemOrder(this.stickyContainer, item.element, prevElement);
         instance.virtualizedSetup();
-        if (renderItem(item, item.element)) {
+        if (renderItem(item, item.element, false)) {
           item.renderedOptionsRevision = this.renderOptionsRevision;
           updatedItems.add(item);
         }
@@ -2594,14 +4089,33 @@ export class CodeView<LAnnotation = undefined> {
         }
         prevElement = item.element;
       }
+      // Bind editors after the item render kicked off; attachItemEditor
+      // no-ops unless the item is in edit mode and not already attached.
+      if (item.item.edit === true) {
+        this.attachItemEditor(item);
+        this.returnParkedFocus(item);
+      }
     }
 
     this.renderState.firstIndex =
       startingIndex <= lastRenderedIndex ? startingIndex : -1;
     this.renderState.lastIndex = lastRenderedIndex;
 
+    this.search.flushPendingTheme();
     this.flushSlotCoordinator();
-    this.reconcileRenderedItems(updatedItems);
+    this.flushManagers(updatedItems);
+    // Read phase: measure a freshly mounted or re-populated host now so its
+    // getBoundingClientRect batches into the same reflow as the item height reads.
+    const { measurementsPending } = this.renderState;
+    if (hostsChanged || measurementsPending) {
+      this.measureMountedHosts();
+    }
+    // `false` when a rendered row read as zero: the root lost its layout during
+    // this frame, before its ResizeObserver could report it.
+    const measured = this.reconcileRenderedItems(
+      !measurementsPending ? updatedItems : undefined
+    );
+    this.renderState.measurementsPending = !measured;
     this.syncContainerHeight();
     this.updateStickyPositioning();
 
@@ -2629,6 +4143,15 @@ export class CodeView<LAnnotation = undefined> {
       anchoredScrollTopAfterRender != null
         ? anchoredScrollTopAfterRender - scrollTopAfterLayout
         : 0;
+
+    this.search.paintHighlights();
+    const { pendingScrollTarget } = this;
+    if (
+      pendingScrollTarget?.type === 'line' &&
+      pendingScrollTarget.searchMatch === true
+    ) {
+      this.search.measureCurrentMatch();
+    }
 
     let postRenderScrollTop = targetScrollTop;
     let shouldCheckPendingTargetSettled = false;
@@ -2662,6 +4185,7 @@ export class CodeView<LAnnotation = undefined> {
     }
     if (
       shouldCheckPendingTargetSettled &&
+      measured &&
       this.pendingScrollTarget != null &&
       this.isPendingTargetSettled(this.pendingScrollTarget)
     ) {
@@ -2669,19 +4193,45 @@ export class CodeView<LAnnotation = undefined> {
       this.scrollAnimation = undefined;
     }
     this.renderState.scrollTop = roundToDevicePixel(syncedScrollTop);
+    this.renderState.viewportHeight = viewportHeight;
 
-    this.flushManagers(updatedItems);
+    // The post-render scroll-correction block above can call applyScrollFix ->
+    // syncPagedScrollScaffolding -> applyStickyPositioning, which recomputes
+    // renderState.stickyHeight from getStickyBounds(windowSpecs) for the
+    // corrected scroll position. The rendered DOM slice was committed earlier in
+    // this frame for the pre-correction window and is not re-rendered here, so
+    // that windowSpecs-based value can diverge from the committed slice by the
+    // scroll-correction delta. Recompute sticky positioning from the committed
+    // renderRange (no-arg path) so renderState.stickyHeight matches the slice
+    // actually in the DOM before we validate it.
+    this.updateStickyPositioning();
+    if (measured) {
+      this.validateStickyContainerHeight();
+    }
+    this.fixContainerFocus();
+
+    // The rendered slice and scroll position are final for this frame, so a
+    // request with no target left pending has reached its line.
+    if (this.pendingScrollTarget == null) {
+      this.finishPendingScroll('settled');
+    }
 
     // If we are hitting a fitPerfectly heuristic, we should queue up another
     // render to fill out content. If we are performing a scroll animation we'll
     // need another render to continue.
-    if (fitPerfectly || this.scrollAnimation != null) {
+    if (
+      fitPerfectly ||
+      (this.pendingInitialScroll?.type === 'position' &&
+        this.getReadyInitialScroll() != null) ||
+      this.scrollAnimation != null ||
+      this.renderState.measurementsPending
+    ) {
       this.render();
     }
   };
 
   private flushManagers(
-    updatedItems: Set<CodeViewContextItem<LAnnotation>>
+    updatedItems: Set<CodeViewContextItem<LAnnotation, Caret>>
   ): void {
     for (const item of updatedItems) {
       item.instance.flushManagers();
@@ -2758,21 +4308,24 @@ export class CodeView<LAnnotation = undefined> {
     this.syncContainerHeight();
     const stickyBounds = this.getStickyBounds(windowSpecs);
     if (stickyBounds == null) {
+      this.stickyOffset.style.height = `${this.getPagedLayoutTop(windowSpecs.top)}px`;
       return;
     }
     this.applyStickyPositioning(stickyBounds);
   }
 
+  // Returns `false` if we can't measure layouts
   private reconcileRenderedItems(
-    updatedItems?: Set<CodeViewContextItem<LAnnotation>>
-  ): void {
+    updatedItems?: Set<CodeViewContextItem<LAnnotation, Caret>>
+  ): boolean {
     const { firstIndex, lastIndex } = this.renderState;
     if (firstIndex === -1) {
-      return;
+      return true;
     }
 
     let currentTop = -1;
     let heightChanged = false;
+    let measured = true;
     // Iterate through the rendered items to reconcile height. If a height
     // has changed, we'll have to iterate all the way till the end to update
     // all appropriate heights
@@ -2799,7 +4352,11 @@ export class CodeView<LAnnotation = undefined> {
           heightChanged = true;
           item.height = item.instance.getVirtualizedHeight();
         }
-        this.validateRenderedItemHeight(item);
+        if (item.instance.unmeasured) {
+          measured = false;
+        } else {
+          this.validateRenderedItemHeight(item);
+        }
       }
       currentTop += item.instance.getVirtualizedHeight();
       if (index < this.items.length - 1) {
@@ -2811,11 +4368,18 @@ export class CodeView<LAnnotation = undefined> {
       this.scrollDirty = true;
       this.scrollHeight = currentTop;
     }
+    return measured;
   }
 
   private updateStickyPositioning(): void {
     const stickyBounds = this.getStickyBounds();
     if (stickyBounds == null) {
+      // No rendered slice means no sticky scaffold: clear the spacer so an
+      // emptied viewer sheds the offset height captured from the last
+      // rendered layout instead of keeping phantom space in the container.
+      if (this.renderState.firstIndex === -1) {
+        this.stickyOffset.style.height = '';
+      }
       return;
     }
     const { stickyTop, stickyBottom } = stickyBounds;
@@ -2833,8 +4397,25 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   private handleScroll = (): void => {
-    if (CodeView.__STOP) {
+    if (
+      typeof process !== 'undefined' &&
+      process.env.NODE_ENV === 'development' &&
+      CodeView.__STOP
+    ) {
       return;
+    }
+    // CodeView records its own scrolls in renderState.scrollTop. If the root's
+    // scrollTop plus the page offset differs by at least 1 px, cancel the
+    // pending restore so it won't undo the user's scroll.
+    if (
+      this.pendingInitialScroll != null &&
+      this.renderState.scrollTop >= 0 &&
+      this.root != null &&
+      Math.abs(
+        this.root.scrollTop + this.scrollPageOffset - this.renderState.scrollTop
+      ) >= 1
+    ) {
+      this.pendingInitialScroll = undefined;
     }
     this.suspendScrollInteractions();
     this.scrollDirty = true;
@@ -2845,21 +4426,87 @@ export class CodeView<LAnnotation = undefined> {
   // Abort any in-flight programmatic scroll when the user takes over.
   // Attached to root as a passive listener for wheel / touchstart /
   // pointerdown / keydown; we never mutate the event, just drop our state.
-  private clearPendingScroll = (): void => {
-    this.pendingScrollTarget = undefined;
+  /** @internal Public for internal classes to utilize. */
+  public clearPendingScroll = (event?: Event): void => {
+    if (event != null) {
+      // Typing and pressing in the find panel is not the user scrolling the
+      // view. A wheel over it is.
+      if (
+        !isUserScrollInput(event) ||
+        (event.type !== 'wheel' && this.search.ownsEvent(event))
+      ) {
+        return;
+      }
+      this.search.userScrolled();
+    }
     this.pendingLayoutAnchor = undefined;
-    this.scrollAnimation = undefined;
+    this.cancelScroll();
   };
 
+  // Drop the in-flight scroll, reporting its request as cancelled. With
+  // onDone, only while that request is still the pending one.
+  public cancelScroll(onDone?: (result: ScrollRequestResult) => void): void {
+    if (onDone != null && this.pendingScrollDone !== onDone) {
+      return;
+    }
+    this.pendingInitialScroll = undefined;
+    this.pendingScrollTarget = undefined;
+    this.scrollAnimation = undefined;
+    this.finishPendingScroll('cancelled');
+  }
+
+  private finishPendingScroll(result: ScrollRequestResult): void {
+    const { pendingScrollDone } = this;
+    this.pendingScrollDone = undefined;
+    pendingScrollDone?.(result);
+  }
+
+  // Before restoring, check for a hidden root that ResizeObserver hasn't reported yet.
+  private hasLayout(): boolean {
+    if (this.rootHasBox === false) {
+      return false;
+    }
+    if (this.rootHasBox === true && this.pendingInitialScroll == null) {
+      return true;
+    }
+    const box = this.root?.getBoundingClientRect();
+    return box != null && (box.width > 0 || box.height > 0);
+  }
+
+  private setRootHasBox(hasBox: boolean): void {
+    this.rootHasBox = hasBox;
+    if (!hasBox) {
+      this.renderState.measurementsPending = true;
+    }
+  }
+
   private handleResize = (entries: ResizeObserverEntry[]) => {
+    let shouldRender = false;
+    // Handle the root's entry first: its size decides whether the other entries
+    // in this batch are real measurements or just the collapse to zero.
+    const rootEntry = entries.find((entry) => entry.target === this.root);
+    if (rootEntry != null) {
+      const { inlineSize, blockSize } = rootEntry.borderBoxSize[0];
+      this.setRootHasBox(inlineSize > 0 || blockSize > 0);
+      this.scrollDirty = true;
+      this.heightDirty = true;
+      shouldRender = true;
+    }
+    if (!this.hasLayout()) {
+      return;
+    }
     for (const entry of entries) {
       // If the sticky container resizes (could be from a render, which it will
       // probably ignore) or if an annotation or line wrap triggers a resize
       if (entry.target === this.stickyContainer) {
-        const blockSize = entry.borderBoxSize[0].blockSize;
-        // If the height of the sticky container was already known, there's
-        // nothing for us to do
-        if (blockSize !== this.renderState.stickyHeight) {
+        const blockSize = observedLayoutSize(
+          entry.target,
+          entry.borderBoxSize[0].blockSize
+        );
+        if (
+          Math.abs(blockSize - this.renderState.stickyHeight) >=
+          SUB_PIXEL_TOLERANCE
+        ) {
           // If content resizes above the viewport, we want to be sure that it
           // doesn't cause things to jump within the viewport
           const currentScrollTop = this.getScrollTop();
@@ -2892,14 +4539,63 @@ export class CodeView<LAnnotation = undefined> {
             this.pendingScrollTarget = undefined;
             this.scrollAnimation = undefined;
           }
+          shouldRender = true;
         }
       }
-      // Root element resize (element-mode only)
-      else {
-        this.scrollDirty = true;
-        this.heightDirty = true;
-        this.render();
+      // A header/footer host resized after mount (async content, fonts, a React
+      // portal filling in). Re-measure and, for a header — which lives above the
+      // items — re-anchor so the content under the user's eyes doesn't jump,
+      // mirroring the stickyContainer branch above. Items are untouched by a host
+      // resize, so we skip reconcileRenderedItems/updateStickyPositioning; the
+      // trailing render() reconciles the range and render window.
+      else if (
+        entry.target === this.header.element ||
+        entry.target === this.footer.element
+      ) {
+        const host =
+          entry.target === this.header.element ? this.header : this.footer;
+        const blockSize = observedLayoutSize(
+          entry.target,
+          entry.borderBoxSize[0].blockSize
+        );
+        if (blockSize !== host.height) {
+          // Capture the anchor with the OLD offset, apply the new height, then
+          // resolve with the NEW offset so the delta cancels the layout shift. A
+          // footer only changes the scroll range, so its anchor resolves to no
+          // change (or a clamp when it shrinks below the current scroll).
+          const currentScrollTop = this.getScrollTop();
+          const anchor = this.getScrollAnchor(currentScrollTop);
+          this.setHostHeight(host, blockSize);
+          const anchoredScrollTop =
+            anchor != null ? this.resolveAnchoredScrollTop(anchor) : undefined;
+          if (anchoredScrollTop != null) {
+            const resizeAnchorDelta = anchoredScrollTop - currentScrollTop;
+            this.applyScrollFix(
+              anchoredScrollTop,
+              currentScrollTop,
+              this.windowSpecs
+            );
+            if (this.scrollAnimation != null) {
+              this.scrollAnimation.position += resizeAnchorDelta;
+            }
+          }
+          if (
+            this.pendingScrollTarget != null &&
+            this.isPendingTargetSettled(this.pendingScrollTarget)
+          ) {
+            this.pendingScrollTarget = undefined;
+            this.scrollAnimation = undefined;
+          }
+          shouldRender = true;
+        }
       }
+    }
+
+    // If the DOM changed in an unexpected way, we should kick
+    // off a synchronous render immediately because it will
+    // ensure no visual jitter if we need to scroll fix
+    if (shouldRender) {
+      this.render(true);
     }
   };
 
@@ -2923,10 +4619,37 @@ export class CodeView<LAnnotation = undefined> {
    * A scroll anchor represents the first fully visible element (in other
    * words, the first file or first line who's top is fully in the viewport).
    */
-  private getScrollAnchor(scrollTop: number): ScrollAnchor | undefined {
-    // If we already have a pendingLayoutAnchor, let's use that.
-    if (this.pendingLayoutAnchor != null) {
-      return this.pendingLayoutAnchor;
+  /** @internal Public for internal classes to utilize. */
+  public getScrollAnchor(
+    scrollTop: number,
+    availableItems: ReadonlyMap<
+      string,
+      CodeViewContextItem<LAnnotation, Caret>
+    > = this.idToItem,
+    viewportHeight?: number
+  ): ItemAnchor | LineAnchor | undefined {
+    let skippedItem: CodeViewContextItem<LAnnotation, Caret> | undefined;
+
+    const { pendingLayoutAnchor } = this;
+    if (pendingLayoutAnchor != null) {
+      const pendingItem = this.idToItem.get(pendingLayoutAnchor.id);
+      if (
+        pendingItem != null &&
+        availableItems.get(pendingLayoutAnchor.id) === pendingItem
+      ) {
+        return pendingLayoutAnchor;
+      }
+      if (pendingItem != null) {
+        skippedItem = pendingItem;
+      }
+    }
+
+    // We shouldn't scroll anchor when at the top, this way if a custom header
+    // gets asynchronously added it won't be hidden when added.  Also like,
+    // logically it doesn't make sense to anchor at the top of the document,
+    // you probably want to see stuff added at the top...
+    if (scrollTop <= 0) {
+      return undefined;
     }
 
     const { firstIndex, lastIndex, stickyTop, stickyBottom } = this.renderState;
@@ -2934,7 +4657,7 @@ export class CodeView<LAnnotation = undefined> {
       return undefined;
     }
 
-    const viewportHeight = this.getHeight();
+    viewportHeight ??= this.getHeight();
     // If we have no previoius frame, we shouldn't scroll anchor
     if (stickyTop === -1 || stickyBottom === -1) {
       return undefined;
@@ -2946,7 +4669,7 @@ export class CodeView<LAnnotation = undefined> {
         continue;
       }
 
-      const absoluteItemTop = this.getLayout().paddingTop + item.top;
+      const absoluteItemTop = this.getItemTopOffset() + item.top;
       const absoluteItemBottom = absoluteItemTop + item.height;
       // Skip items entirely above the viewport since we can't see it
       if (absoluteItemBottom <= scrollTop) {
@@ -2955,6 +4678,12 @@ export class CodeView<LAnnotation = undefined> {
       // If the item starts below the viewport bottom we are done searching.
       if (absoluteItemTop >= scrollTop + viewportHeight) {
         break;
+      }
+
+      const itemIsAvailable = availableItems.get(item.item.id) === item;
+      if (!itemIsAvailable) {
+        skippedItem ??= item;
+        continue;
       }
 
       if (absoluteItemTop >= scrollTop) {
@@ -2984,6 +4713,28 @@ export class CodeView<LAnnotation = undefined> {
       }
     }
 
+    // If we couldn't find an anchored item and we have a skipped item, lets
+    // attempt to anchor to the top of the item that came after it
+    if (skippedItem != null) {
+      for (
+        let index = skippedItem.index + 1;
+        index < this.items.length;
+        index++
+      ) {
+        const candidate = this.items[index];
+        if (
+          candidate != null &&
+          availableItems.get(candidate.item.id) === candidate
+        ) {
+          return {
+            type: 'item',
+            id: candidate.item.id,
+            viewportOffset: 0,
+          };
+        }
+      }
+    }
+
     // I don't think we'll ever make it this far...
     return undefined;
   }
@@ -2996,14 +4747,17 @@ export class CodeView<LAnnotation = undefined> {
    * undefined.
    */
   private resolveAnchoredScrollTop(anchor: ScrollAnchor): number | undefined {
+    if (anchor.type === 'position') {
+      return this.clampScrollTop(anchor.position);
+    }
     const item = this.idToItem.get(anchor.id);
     if (item == null) {
       return undefined;
     }
 
-    const { paddingTop } = this.getLayout();
+    const itemTopOffset = this.getItemTopOffset();
     if (anchor.type === 'item') {
-      const absoluteItemTop = paddingTop + item.top;
+      const absoluteItemTop = itemTopOffset + item.top;
       return this.clampScrollTop(absoluteItemTop - anchor.viewportOffset);
     }
 
@@ -3014,8 +4768,68 @@ export class CodeView<LAnnotation = undefined> {
     if (linePosition == null) {
       return undefined;
     }
-    const absoluteLineTop = paddingTop + item.top + linePosition.top;
+    const absoluteLineTop = itemTopOffset + item.top + linePosition.top;
     return this.clampScrollTop(absoluteLineTop - anchor.viewportOffset);
+  }
+
+  // Restoring a missing or collapsed line should still take us to its file.
+  private getRestoreAnchor(anchor: ScrollAnchor): ScrollAnchor {
+    if (
+      anchor.type === 'line' &&
+      (this.idToItem.get(anchor.id)?.item.collapsed === true ||
+        this.resolveAnchoredScrollTop(anchor) == null)
+    ) {
+      return {
+        type: 'item',
+        id: anchor.id,
+        viewportOffset: anchor.viewportOffset,
+      };
+    }
+    return anchor;
+  }
+
+  /** Capture the last rendered viewport, even while the pane is hidden. */
+  public captureScrollAnchor(): ScrollAnchor {
+    const { scrollTop: position, viewportHeight } = this.renderState;
+    // A shorter list can invalidate the rendered indices before the next render.
+    if (position === -1 && this.pendingLayoutAnchor != null) {
+      return { ...this.pendingLayoutAnchor };
+    }
+    if (position <= 0) {
+      return { type: 'position', position: 0 };
+    }
+    const anchor = this.getScrollAnchor(
+      position,
+      this.idToItem,
+      viewportHeight
+    );
+    return anchor != null ? { ...anchor } : { type: 'position', position };
+  }
+
+  /**
+   * An external API so CodeView can be given an existing scroll anchor from an
+   * external source
+   */
+  public scrollToAnchor(
+    anchor: ScrollAnchor,
+    behavior?: CodeViewScrollBehavior
+  ): void {
+    if (anchor.type !== 'position' && !this.idToItem.has(anchor.id)) {
+      return;
+    }
+    this.requestScroll({
+      type: 'anchor',
+      anchor: { ...this.getRestoreAnchor(anchor) },
+      behavior,
+    });
+  }
+
+  /**
+   * Whether the view is still at the saved position.
+   */
+  public isAtScrollAnchor(anchor: ScrollAnchor): boolean {
+    const top = this.resolveAnchoredScrollTop(this.getRestoreAnchor(anchor));
+    return top != null && Math.abs(top - this.getScrollTop()) < 1;
   }
 
   /**
@@ -3080,13 +4894,16 @@ export class CodeView<LAnnotation = undefined> {
   }
 
   public getScrollTop(): number {
-    if (!this.scrollDirty) {
-      return this.scrollTop;
+    if (this.scrollDirty) {
+      this.refreshScrollTop();
     }
+    return this.scrollTop;
+  }
+
+  private refreshScrollTop(): void {
     this.scrollDirty = false;
     const rootScrollTop = this.root?.scrollTop ?? 0;
     this.scrollTop = this.clampScrollTop(rootScrollTop + this.scrollPageOffset);
-    return this.scrollTop;
   }
 
   public getHeight(): number {
@@ -3094,7 +4911,7 @@ export class CodeView<LAnnotation = undefined> {
       return this.height;
     }
     this.heightDirty = false;
-    this.height = this.root?.getBoundingClientRect().height ?? 0;
+    this.height = this.root?.clientHeight ?? 0;
     return this.height;
   }
 
@@ -3106,19 +4923,18 @@ export class CodeView<LAnnotation = undefined> {
     if (this.slotCoordinator == null) {
       return;
     }
-    const { onSnapshotChange } = this.slotCoordinator;
 
-    const slotSnapshot = getSlotSnapshot(
-      this.getRenderedItems(),
-      this.slotCoordinator
-    );
-
-    if (areSlotSnapshotsEqual(this.slotSnapshot, slotSnapshot)) {
+    const slotSnapshot = this.buildSlotSnapshot(this.slotCoordinator);
+    if (
+      !this.slotSnapshotStale &&
+      areManagedSnapshotsEqual(this.slotSnapshot, slotSnapshot)
+    ) {
       return;
     }
 
+    this.slotSnapshotStale = false;
     this.slotSnapshot = slotSnapshot;
-    onSnapshotChange(slotSnapshot);
+    this.slotCoordinator.onSnapshotChange(slotSnapshot);
   }
 
   private notifyScroll(): void {
@@ -3220,16 +5036,18 @@ export class CodeView<LAnnotation = undefined> {
       }
       item.top = runningTop;
       if (item.type === 'diff') {
-        item.height = item.instance.prepareCodeViewItem(
+        item.height = item.instance.updateCodeViewLayout(
           item.item.fileDiff,
           runningTop,
-          reset
+          reset,
+          item.item.annotations ?? []
         );
       } else {
-        item.height = item.instance.prepareCodeViewItem(
+        item.height = item.instance.updateCodeViewLayout(
           item.item.file,
           runningTop,
-          reset
+          reset,
+          item.item.annotations ?? []
         );
       }
       runningTop += item.height;
@@ -3246,11 +5064,13 @@ export class CodeView<LAnnotation = undefined> {
 
   private resetRenderState() {
     this.renderState.scrollTop = -1;
+    this.renderState.viewportHeight = 0;
     this.renderState.firstIndex = -1;
     this.renderState.lastIndex = -1;
     this.renderState.stickyHeight = 0;
     this.renderState.stickyTop = -1;
     this.renderState.stickyBottom = -1;
+    this.renderState.measurementsPending = false;
   }
 
   // We actually need a bit of overscroll even when attempting to fit perfectly
@@ -3263,20 +5083,30 @@ export class CodeView<LAnnotation = undefined> {
   }
 }
 
-function prepareItemInstance<LAnnotation>(
-  item: CodeViewContextItem<LAnnotation>
+function prepareItemInstance<LAnnotation, Caret>(
+  item: CodeViewContextItem<LAnnotation, Caret>
 ): number {
   item.instance.cleanUp(true);
   if (item.type === 'diff') {
-    return item.instance.prepareCodeViewItem(item.item.fileDiff, item.top);
+    return item.instance.updateCodeViewLayout(
+      item.item.fileDiff,
+      item.top,
+      undefined,
+      item.item.annotations ?? []
+    );
   } else {
-    return item.instance.prepareCodeViewItem(item.item.file, item.top);
+    return item.instance.updateCodeViewLayout(
+      item.item.file,
+      item.top,
+      undefined,
+      item.item.annotations ?? []
+    );
   }
 }
 
-function shouldClearPool<LAnnotation>(
-  previousOptions: CodeViewOptions<LAnnotation>,
-  nextOptions: CodeViewOptions<LAnnotation>
+function hasThemeOptionChanged<LAnnotation, Caret>(
+  previousOptions: CodeViewOptions<LAnnotation, Caret>,
+  nextOptions: CodeViewOptions<LAnnotation, Caret>
 ): boolean {
   return (
     !areThemesEqual(
@@ -3284,14 +5114,13 @@ function shouldClearPool<LAnnotation>(
       nextOptions.theme ?? DEFAULT_THEMES
     ) ||
     (previousOptions.themeType ?? 'system') !==
-      (nextOptions.themeType ?? 'system') ||
-    previousOptions.unsafeCSS !== nextOptions.unsafeCSS
+      (nextOptions.themeType ?? 'system')
   );
 }
 
-function hasItemLayoutOptionChanged<LAnnotation>(
-  previousOptions: CodeViewOptions<LAnnotation>,
-  nextOptions: CodeViewOptions<LAnnotation>
+function hasItemLayoutOptionChanged<LAnnotation, Caret>(
+  previousOptions: CodeViewOptions<LAnnotation, Caret>,
+  nextOptions: CodeViewOptions<LAnnotation, Caret>
 ): boolean {
   return (
     (previousOptions.overflow ?? 'scroll') !==
@@ -3316,9 +5145,9 @@ function hasItemLayoutOptionChanged<LAnnotation>(
   );
 }
 
-function hasCodeViewDiffEstimateOptionChanged<LAnnotation>(
-  previousOptions: CodeViewOptions<LAnnotation>,
-  nextOptions: CodeViewOptions<LAnnotation>
+function hasCodeViewDiffEstimateOptionChanged<LAnnotation, Caret>(
+  previousOptions: CodeViewOptions<LAnnotation, Caret>,
+  nextOptions: CodeViewOptions<LAnnotation, Caret>
 ): boolean {
   return (
     (previousOptions.disableFileHeader ?? false) !==
@@ -3363,8 +5192,8 @@ function formatSelectedLinePoint(
   return `${side === 'deletions' ? 'D' : 'A'}${lineNumber}`;
 }
 
-function renderItem<LAnnotation>(
-  item: CodeViewContextItem<LAnnotation>,
+function renderItem<LAnnotation, Caret>(
+  item: CodeViewContextItem<LAnnotation, Caret>,
   fileContainer?: HTMLElement,
   forceRender = false
 ): boolean {
@@ -3374,7 +5203,7 @@ function renderItem<LAnnotation>(
       fileContainer,
       fileDiff: item.item.fileDiff,
       forceRender,
-      lineAnnotations: item.item.annotations,
+      lineAnnotations: item.item.annotations ?? [],
     });
   } else {
     return item.instance.render({
@@ -3382,7 +5211,7 @@ function renderItem<LAnnotation>(
       fileContainer,
       file: item.item.file,
       forceRender,
-      lineAnnotations: item.item.annotations,
+      lineAnnotations: item.item.annotations ?? [],
     });
   }
 }
@@ -3410,18 +5239,25 @@ function syncRenderedItemOrder(
   }
 }
 
-function hasAnnotations<LAnnotation>(item: CodeViewItem<LAnnotation>): boolean {
-  return (item.annotations?.length ?? 0) > 0;
+// Also count annotations that stay displayed while a replacement without them
+// is being highlighted.
+function hasAnnotations<LAnnotation, Caret>(
+  renderedItem: CodeViewRenderedItem<LAnnotation, Caret>
+): boolean {
+  return (
+    (renderedItem.item.annotations?.length ?? 0) > 0 ||
+    getCodeViewItemRenderData(renderedItem).lineAnnotations.length > 0
+  );
 }
 
-function getSlotSnapshot<LAnnotation>(
-  renderedItems: CodeViewRenderedItem<LAnnotation>[],
+function getSlotItems<LAnnotation, Caret>(
+  renderedItems: CodeViewRenderedItem<LAnnotation, Caret>[],
   {
     hasHeaderRenderers,
     hasAnnotationRenderer,
     hasGutterRenderer,
-  }: CodeViewCoordinator<LAnnotation>
-): CodeViewRenderedItem<LAnnotation>[] | undefined {
+  }: CodeViewCoordinator<LAnnotation, Caret>
+): CodeViewRenderedItem<LAnnotation, Caret>[] | undefined {
   if (renderedItems.length === 0) {
     return undefined;
   }
@@ -3434,43 +5270,13 @@ function getSlotSnapshot<LAnnotation>(
     return undefined;
   }
 
-  const slotSnapshot: CodeViewRenderedItem<LAnnotation>[] = [];
+  const slotSnapshot: CodeViewRenderedItem<LAnnotation, Caret>[] = [];
 
   for (const renderedItem of renderedItems) {
-    if (hasAnnotations(renderedItem.item)) {
+    if (hasAnnotations(renderedItem)) {
       slotSnapshot.push(renderedItem);
     }
   }
 
   return slotSnapshot.length > 0 ? slotSnapshot : undefined;
-}
-
-function areSlotSnapshotsEqual<LAnnotation>(
-  previous: CodeViewRenderedItem<LAnnotation>[] | undefined,
-  next: CodeViewRenderedItem<LAnnotation>[] | undefined
-): boolean {
-  if (previous == null || next == null) {
-    return previous === next;
-  }
-
-  if (previous.length !== next.length) {
-    return false;
-  }
-
-  for (let index = 0; index < previous.length; index++) {
-    const previousItem = previous[index];
-    const nextItem = next[index];
-    if (
-      previousItem == null ||
-      nextItem == null ||
-      previousItem.id !== nextItem.id ||
-      previousItem.type !== nextItem.type ||
-      previousItem.element !== nextItem.element ||
-      previousItem.version !== nextItem.version
-    ) {
-      return false;
-    }
-  }
-
-  return true;
 }

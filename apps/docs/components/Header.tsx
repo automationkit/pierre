@@ -5,6 +5,7 @@ import {
   IconBrandDiscord,
   IconBrandGithub,
   IconChevronFlat,
+  IconChevronSm,
   IconParagraph,
 } from '@pierre/icons';
 import Link from 'next/link';
@@ -14,12 +15,21 @@ import { useEffect, useState } from 'react';
 import { HeaderMobileMenu } from './HeaderMobileMenu';
 import { Button } from './ui/button';
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './ui/dropdown-menu';
+import {
+  DIFFS_THEME_PATH,
   getExternalUrl,
   getProductFromPathname,
-  type ProductId,
-  PRODUCTS,
+  type ProductConfig,
 } from '@/lib/product-config';
 import { cn } from '@/lib/utils';
+
+const DIFFSHUB_URL = 'https://diffshub.com';
 
 export interface HeaderProps {
   onMobileMenuToggle?: () => void;
@@ -59,10 +69,84 @@ function NavLink({ href, basePath, children }: NavLinkProps) {
   );
 }
 
-// Order in which we render cross-site links in the desktop nav. DiffsHub is
-// intentionally last so the long-standing Diffs↔Trees pair stays first when
-// viewed from either of those two sites.
-const OTHER_PRODUCT_IDS: ProductId[] = ['diffs', 'trees', 'diffshub'];
+function MoreMenu({
+  pathname,
+  product,
+}: {
+  pathname: string;
+  product: ProductConfig;
+}) {
+  const isDiffs = product.id === 'diffs';
+  const links = [
+    { label: 'Highlights', path: '/highlights' },
+    { label: 'Words', path: '/words' },
+    { label: 'Themes', path: DIFFS_THEME_PATH },
+    { label: 'Icons', path: '/icons' },
+  ].map(({ label, path }) => ({
+    label,
+    href: `${isDiffs ? product.basePath : getExternalUrl('diffs')}${path}`,
+    active: isDiffs && pathname.startsWith(`${product.basePath}${path}`),
+  }));
+  const isMoreActive = links.some((link) => link.active);
+  const otherProductId = product.id === 'diffs' ? 'trees' : 'diffs';
+  const otherProductName = product.id === 'diffs' ? 'Trees' : 'Diffs';
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className={cn(
+            'text-muted-foreground group gap-1 px-2 font-normal data-[state=open]:text-foreground',
+            isMoreActive && 'text-foreground font-medium'
+          )}
+        >
+          More
+          <IconChevronSm className="opacity-75 transition-transform group-data-[state=open]:rotate-180" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-40">
+        {links.map(({ label, href, active }) => (
+          <DropdownMenuItem
+            key={href}
+            asChild
+            className="cursor-pointer"
+            selected={active}
+          >
+            {isDiffs ? (
+              <Link href={href} aria-current={active ? 'page' : undefined}>
+                {label}
+              </Link>
+            ) : (
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {label}
+                <IconArrowUpRight className="ml-auto opacity-60" />
+              </a>
+            )}
+          </DropdownMenuItem>
+        ))}
+        <DropdownMenuSeparator className="mx-1.5" />
+        <DropdownMenuItem asChild className="cursor-pointer">
+          <a
+            href={getExternalUrl(otherProductId)}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {otherProductName}
+            <IconArrowUpRight className="ml-auto opacity-60" />
+          </a>
+        </DropdownMenuItem>
+        <DropdownMenuItem asChild className="cursor-pointer">
+          <a href={DIFFSHUB_URL} target="_blank" rel="noopener noreferrer">
+            DiffsHub
+            <IconArrowUpRight className="ml-auto opacity-60" />
+          </a>
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
 
 interface IconLinkProps {
   href: string;
@@ -130,8 +214,17 @@ export function Header({ onMobileMenuToggle, className }: HeaderProps) {
       <div className="flex items-baseline gap-1.5">
         <Link
           href={homeHref}
-          className="text-foreground hover:text-foreground/80 text-lg leading-[20px] font-semibold transition-colors"
+          className="text-foreground hover:text-foreground/80 flex items-center gap-2 text-lg leading-[20px] font-semibold transition-colors"
         >
+          {/* Product favicon, mirroring the per-site icon set in the layout. */}
+          <img
+            src={`/${product.id}-brand/icon.svg`}
+            alt=""
+            aria-hidden="true"
+            width={24}
+            height={24}
+            className="hidden size-6 shrink-0"
+          />
           {product.name}
         </Link>
         <span className="text-muted-foreground hidden text-sm leading-[20px] md:inline">
@@ -149,7 +242,14 @@ export function Header({ onMobileMenuToggle, className }: HeaderProps) {
 
       <div className="mr-auto flex items-center gap-1 md:hidden">
         <IconChevronFlat size={16} className="text-border" />
-        <Button variant="ghost" size="icon" onClick={handleMobileToggle}>
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={handleMobileToggle}
+          aria-label={
+            ownsPopover ? 'Toggle navigation menu' : 'Toggle table of contents'
+          }
+        >
           <IconParagraph />
         </Button>
       </div>
@@ -167,29 +267,15 @@ export function Header({ onMobileMenuToggle, className }: HeaderProps) {
           <NavLink href="/" basePath={product.basePath}>
             Home
           </NavLink>
-          {product.id !== 'diffshub' && (
-            <NavLink href="/docs" basePath={product.basePath}>
-              Docs
+          {product.id === 'diffs' && (
+            <NavLink href="/edit" basePath={product.basePath}>
+              Edit
             </NavLink>
           )}
-          {OTHER_PRODUCT_IDS.filter((id) => id !== product.id).map((id) => (
-            <Button
-              key={id}
-              variant="ghost"
-              size="sm"
-              asChild
-              className="text-muted-foreground gap-0.5 px-2 font-normal"
-            >
-              <Link
-                href={getExternalUrl(id)}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                {PRODUCTS[id].name}
-                <IconArrowUpRight />
-              </Link>
-            </Button>
-          ))}
+          <NavLink href="/docs" basePath={product.basePath}>
+            Docs
+          </NavLink>
+          <MoreMenu pathname={pathname} product={product} />
 
           <div className="border-border mx-2 h-5 w-px border-l" />
         </div>

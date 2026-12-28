@@ -1,95 +1,50 @@
 ### SSR API
 
-The SSR entry point lives in `@pierre/trees/ssr`. It owns server preload and the
-server-to-client handoff contract.
-
-#### Server-preload-first contract
-
-Start with the server step, not the client step. Call `preloadFileTree(options)`
-on the server, then pass the returned value forward as one opaque handoff
-object.
-
-<DocsCodeExample {...SSR_API_EXAMPLE} />
-
-Hydration reuses that server work. It is not a separate rendering strategy with
-a different public data model.
+Import both functions from `@pierre/trees/ssr` or `@pierre/trees`. See
+[SSR](#ssr) for complete React and vanilla examples.
 
 #### `preloadFileTree(...)`
 
-`preloadFileTree(...)`:
+`preloadFileTree(options: FileTreeOptions)` returns a `FileTreeSsrPayload`. Pass
+it unchanged to React's `preloadedData` or to the serializer.
 
-- accepts the shared `FileTreeOptions` surface
-- pre-renders the tree for first paint
-- returns an opaque SSR payload
-
-The current exported payload type name is `FileTreeSsrPayload`, but the
-docs-facing rule stays the same: pass it through unchanged.
+<DocsCodeExample {...SSR_API_EXAMPLE} />
 
 #### `serializeFileTreeSsrPayload(...)`
 
-`serializeFileTreeSsrPayload(payload, mode?)` turns the preloaded payload back
-into a full host-markup string.
+`serializeFileTreeSsrPayload(payload, mode?)` returns a string containing the
+host and its shadow DOM template. Choose the mode by how you insert it.
 
-Use it when your server integration needs a serialized HTML string instead of
-passing the payload through a framework-specific render boundary. The payload
-still stays opaque at the docs level.
-
-#### Opaque payload framing
-
-Treat the preload result as a handoff object, not as a field-by-field
-integration surface.
-
-Docs can name the runtime touchpoints that consume it:
-
-- React passes the payload as `preloadedData`
-- Vanilla hydrates the server-rendered tree already in the page with
-  `hydrate({ fileTreeContainer })`
-
-Do not center raw payload fields as the public story.
+| Mode                      | Use                                                                                                       |
+| ------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `'declarative'` (default) | Send the markup in an HTML response. The browser can attach the shadow root while parsing.                |
+| `'dom'`                   | Insert trusted HTML via a DOM API such as `innerHTML`. Trees adopts the template when preparing the host. |
 
 #### Handoff rules
 
-Server and client must agree on the same tree-defining options.
+Use the same ID, input, sort order, expansion, initial selection, search,
+labels, icons and rendering options on both sides. With React Server Components,
+pass prepared data across the boundary and recreate functions and engine handles
+on the client. Attach async sources after hydration.
 
-Match:
+#### Custom element registration
 
-- the same path source (`paths`, prepared input, or presorted prepared input)
-- the same `id` discipline
-- the same expansion and search-affecting options when they change the initial
-  rendered tree
-- the same appearance-affecting options when they change initial markup or icon
-  output
+To register `<file-tree-container>` independently in a browser, use this
+side-effect import.
 
-Mismatches are not a supported partial merge. They produce hydration mismatch or
-incorrect first state.
+```ts
+import '@pierre/trees/web-components';
+```
 
-#### Prepared input and hydration
+`FILE_TREE_TAG_NAME` from the root package gives the tag name. The standard
+mount and hydration paths already prepare the host. Registration alone doesn't
+connect a model.
 
-Hydration works with raw `paths` or prepared input, but the recommended scale
-path is server-prepared input with matching client consumption.
+For custom hosts the same entry point exports these helpers.
 
-For the shared input model behind that rule, read
-[Shared concepts](#shared-concepts-input-shapes).
-
-#### React handoff
-
-React still creates the model with `useFileTree(...)`, then passes the payload
-to `<FileTree model={model} preloadedData={payload} />`.
-
-For the full runtime surface, read [React API](#react-api). For the workflow
-guide, read [SSR](#ssr).
-
-#### Vanilla handoff
-
-Vanilla emits the server-rendered tree into the page first, creates
-`new FileTree(options)` on the client, then calls
-`fileTree.hydrate({ fileTreeContainer })` against the existing host.
-
-For the full runtime surface, read [Vanilla API](#vanilla-api). For the workflow
-guide, read [SSR](#ssr).
-
-#### Advanced note boundary
-
-If you mention declarative shadow DOM or hydration warnings, keep that note
-short and secondary. This page owns the public handoff contract, not DOM
-internals.
+| Export                                        | Purpose                                                        |
+| --------------------------------------------- | -------------------------------------------------------------- |
+| `FileTreeContainerLoaded`                     | Indicates that the module ran.                                 |
+| `adoptDeclarativeShadowDom(host, shadowRoot)` | Copy the host template's contents into an empty shadow root.   |
+| `ensureFileTreeStyles(shadowRoot)`            | Install the core stylesheet.                                   |
+| `prepareFileTreeShadowRoot(host, shadowRoot)` | Adopt markup, install styles and measure the scrollbar gutter. |

@@ -1,6 +1,19 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
+@keyframes pipes-screensaver-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.pipes-screensaver:not([hidden]) {
+  animation: pipes-screensaver-fade-in 1000ms ease-out both;
+}
+
 @custom-variant light (&:is(.light *));
 @custom-variant dark (&:is(.dark *, .dark));
 
@@ -63,11 +76,7 @@
   --accent-foreground: oklch(0.205 0 0);
   --destructive: oklch(0.577 0.245 27.325);
   --border: oklch(0.922 0 0);
-  --border-opaque: color-mix(
-    in oklch,
-    var(--border) 100%,
-    var(--diffshub-sidebar-bg) 0%
-  );
+  --border-opaque: var(--border);
   --input: oklch(0.922 0 0);
   --ring: oklch(0.708 0 0);
   --chart-1: oklch(0.646 0.222 41.116);
@@ -83,8 +92,6 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: oklch(0.708 0 0);
-
-  --diffshub-sidebar-bg: #f7f7f7;
 
   color-scheme: light;
 }
@@ -106,11 +113,7 @@
   --accent-foreground: oklch(0.985 0 0);
   --destructive: oklch(0.704 0.191 22.216);
   --border: oklch(1 0 0 / 10%);
-  --border-opaque: color-mix(
-    in oklch,
-    var(--diffshub-sidebar-bg) 90%,
-    oklch(1 0 0)
-  );
+  --border-opaque: color-mix(in oklch, #101010 90%, oklch(1 0 0));
   --color-border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.556 0 0);
@@ -127,7 +130,6 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
-  --diffshub-sidebar-bg: #101010;
   color-scheme: dark;
 }
 
@@ -149,11 +151,7 @@
     --accent-foreground: oklch(0.985 0 0);
     --destructive: oklch(0.704 0.191 22.216);
     --border: oklch(1 0 0 / 10%);
-    --border-opaque: color-mix(
-      in oklch,
-      var(--diffshub-sidebar-bg) 90%,
-      oklch(1 0 0)
-    );
+    --border-opaque: color-mix(in oklch, #101010 90%, oklch(1 0 0));
     --color-border: oklch(1 0 0 / 10%);
     --input: oklch(1 0 0 / 15%);
     --ring: oklch(0.556 0 0);
@@ -174,10 +172,18 @@
   }
 }
 
-@media (width <= 768px) {
-  body.diffshub {
-    background-color: light-dark(#fff, oklch(14.5% 0 0));
-  }
+/* Box-drawing glyphs (U+2500-257F) cut from JetBrains Mono, which shares
+   Berkeley Mono's 600/1000 advance. Berkeley Mono's --font-berkeley-mono
+   fallback list names this family first, so the glyphs Berkeley lacks
+   (like ━ ╰ ╴) stay on the character grid on every OS. unicode-range keeps
+   the file from loading on pages that never render these characters.
+   License: see NOTICE.md. */
+@font-face {
+  font-family: 'JetBrains Mono Box Drawing';
+  src: url('./JetBrainsMonoBoxDrawing.woff2') format('woff2');
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+2500-257F;
 }
 
 :root {
@@ -197,18 +203,19 @@
   body {
     @apply bg-background text-foreground font-geist;
   }
-  body.diffshub {
-    background-color: var(--diffshub-sidebar-bg);
-  }
   textarea {
     @apply outline-offset-1;
   }
-  code {
+  code,
+  kbd {
     font-family: var(--diffs-font-family);
     font-size: 95%;
     font-weight: 500;
     color: var(--color-primary);
     letter-spacing: -0.025em;
+  }
+  kbd {
+    @apply text-muted-foreground bg-accent min-w-[1.75em] rounded-sm px-1.25 py-0.25 text-center shadow-[inset_0_-1px_0_var(--color-border)];
   }
 
   h2,
@@ -217,6 +224,14 @@
   h5,
   h6 {
     @apply scroll-mt-5;
+  }
+
+  b,
+  strong {
+    font-weight: 500 !important;
+  }
+  .strong-fg strong {
+    @apply text-foreground;
   }
 
   /* Heading anchor links */
@@ -252,6 +267,9 @@
     @apply text-foreground hover:text-foreground decoration-muted-foreground hover:decoration-foreground underline decoration-[1px] underline-offset-3 transition-[text-decoration-color,text-underline-offset];
   }
 
+  .styled-link {
+    @apply text-foreground decoration-muted-foreground hover:decoration-foreground focus-visible:decoration-foreground underline decoration-[1px] underline-offset-3 transition-[color,text-decoration-color,text-underline-offset] focus-visible:rounded-xs focus-visible:outline-2 focus-visible:outline-offset-2;
+  }
   .no-scrollbar::-webkit-scrollbar {
     display: none;
   }
@@ -276,15 +294,39 @@
   @apply overflow-hidden rounded-lg border border-transparent dark:border-neutral-800;
 }
 
+/* Per-file "Edit" toggle shared by the playground React Virtualizer and vanilla
+   Virtualizer views, matching the CodeView view's toggle. The vanilla view
+   renders it into a diff header's metadata slot; slotted content lives in the
+   light DOM, so this app stylesheet reaches it. Active state is driven by
+   `aria-pressed`; both state icons and both labels ("Edit" / "Editing") are
+   always present and CSS shows the matching pair, so the vanilla toggle only
+   has to flip the attribute. */
+/* Edit-session controls rendered into file/diff header metadata slots by the
+   playground surfaces (React and vanilla alike): an Edit button, replaced by
+   Cancel + Save while a session is active. */
+.playground-edit-actions {
+  @apply -mr-[8px] flex items-center gap-1.5;
+}
+.playground-edit-button {
+  @apply flex cursor-pointer items-center rounded-sm border bg-transparent px-2 py-1 text-xs text-neutral-500 transition;
+}
+.playground-edit-button:hover {
+  @apply border-neutral-300 bg-neutral-100 text-neutral-700;
+}
+.playground-edit-button[data-action='cancel']:hover {
+  @apply border-red-300 bg-red-50 text-red-600;
+}
+.playground-edit-button[data-action='save'] {
+  @apply border-blue-400/50 bg-blue-500/25 text-blue-600;
+}
+.playground-edit-button[data-action='save']:hover {
+  @apply border-blue-400/50 bg-blue-500/35 text-blue-600;
+}
+
 .cv-scrollbar {
-  /* Themed thumb from useThemeChromeStyle; light-dark fallback for
-     non-themed contexts. */
-  --cv-scrollbar-thumb-bg: var(
-    --diffshub-scrollbar-thumb-bg,
-    light-dark(
-      color-mix(in lab, var(--background) 85%, black),
-      color-mix(in lab, var(--background) 80%, white)
-    )
+  --cv-scrollbar-thumb-bg: light-dark(
+    color-mix(in lab, var(--background) 85%, black),
+    color-mix(in lab, var(--background) 80%, white)
   );
   scrollbar-gutter: stable;
 }
@@ -295,13 +337,10 @@
 }
 
 .cv-scrollbar::-webkit-scrollbar-track {
-  /* Themed editor surface so the gutter isn't a dark band beside the diff;
-     transparent fallback keeps default behavior. */
-  background: var(--diffshub-scrollbar-track-bg, transparent);
+  background: transparent;
   /* Reuse the inter-file separator so the gutter edge reads as one hairline
      with the file boundaries. */
-  border-left: 1px solid
-    var(--diffshub-diff-separator, var(--color-border-opaque));
+  border-left: 1px solid var(--color-border-opaque);
   margin-top: -1px;
 }
 
@@ -342,8 +381,7 @@
 
 @supports (-moz-appearance: none) {
   .cv-scrollbar {
-    scrollbar-color: var(--cv-scrollbar-thumb-bg)
-      var(--diffshub-scrollbar-track-bg, transparent);
+    scrollbar-color: var(--cv-scrollbar-thumb-bg) transparent;
   }
   .cv-mini-scrollbar {
     scrollbar-color: var(--cv-mini-scrollbar-thumb-bg) transparent;
@@ -394,27 +432,6 @@
   .faq-item[open]::details-content {
     block-size: auto;
   }
-}
-
-.diffshub-border-deleted {
-  display: inline-flex;
-  align-items: stretch;
-}
-
-.diffshub-border-deleted::before {
-  flex-shrink: 0;
-  display: block;
-  content: '';
-  width: 4px;
-  height: 24px;
-  background-image: linear-gradient(
-    0deg,
-    light-dark(#ff2e3f, #ff6762) 50%,
-    light-dark(#ffdbd6, #3e1715) 50%
-  );
-  background-repeat: repeat;
-  background-size: 2px 2px;
-  background-size: calc(1lh / round(1lh / 2px)) calc(1lh / round(1lh / 2px));
 }
 
 /* Docs sidebar: shares mobile popover styles, adds desktop sticky overrides */

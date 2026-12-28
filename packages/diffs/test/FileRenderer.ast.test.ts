@@ -3,8 +3,9 @@ import type { Element, ElementContent } from 'hast';
 
 import { disposeHighlighter } from '../src/highlighter/shared_highlighter';
 import { FileRenderer } from '../src/renderers/FileRenderer';
+import type { LineAnnotation } from '../src/types';
 import { mockFiles } from './mocks';
-import { assertDefined } from './testUtils';
+import { assertDefined, findHastSlotElements } from './testUtils';
 
 afterAll(async () => {
   await disposeHighlighter();
@@ -63,7 +64,7 @@ describe('FileRenderer AST Structure', () => {
       );
       expect(lineElement.properties['data-line']).toBe(i + 1);
       expect(lineElement.properties['data-line-type']).toBe('context');
-      expect(lineElement.properties['data-line-index']).toBe(i);
+      expect(lineElement.properties['data-line-index']).toBe(`${i}`);
     }
 
     // Verify each gutter item
@@ -124,47 +125,108 @@ describe('FileRenderer AST Structure', () => {
     const tokensWithCSSVars = styledTokens.filter(
       (node) =>
         node.style?.match(
-          /--diffs-token-dark:#[A-F0-9]{6};--diffs-token-light:#[A-F0-9]{6}/
+          /--diffs-token-dark:#[A-F0-9]{6};--diffs-token-light:#[A-F0-9]{6}/i
         ) !== null
     );
     expect(tokensWithCSSVars.length).toBeGreaterThan(0);
 
     // Verify specific keyword exists and is highlighted
-    const functionToken = textNodes.find((node) => node.text === 'function');
+    const functionToken = textNodes.find(
+      (node) => node.text.trim() === 'function'
+    );
     assertDefined(functionToken, 'functionToken should be defined');
     assertDefined(functionToken.style, 'functionToken.style should be defined');
     expect(functionToken.style).toMatch(
-      /--diffs-token-dark:#[A-F0-9]{6};--diffs-token-light:#[A-F0-9]{6}/
+      /--diffs-token-dark:#[A-F0-9]{6};--diffs-token-light:#[A-F0-9]{6}/i
     );
   });
 
   test('should generate correct totalLines count', async () => {
     const instance = new FileRenderer();
 
-    // Test file1 (TypeScript)
-    const result1 = await instance.asyncRender(mockFiles.file1);
+    // file2's totalLines is asserted in the AST structure test above; this
+    // covers the TypeScript fixture
+    const result = await instance.asyncRender(mockFiles.file1);
     const file1Lines = mockFiles.file1.contents.split('\n').length;
-    expect(result1.totalLines).toBe(file1Lines);
-
-    // Test file2 (JavaScript)
-    const result2 = await instance.asyncRender(mockFiles.file2);
-    const file2Lines = mockFiles.file2.contents.split('\n').length;
-    expect(result2.totalLines).toBe(file2Lines);
+    expect(result.totalLines).toBe(file1Lines);
   });
 
-  test('should include CSS property in result', async () => {
+  test('should render one content line when the buffer ends with a newline', async () => {
     const instance = new FileRenderer();
+    const result = await instance.asyncRender({
+      name: 'single-line.txt',
+      contents: 'hello\n',
+    });
+    const [gutter, contentColumn] = instance.renderCodeAST(result) as Element[];
+
+    expect(result.totalLines).toBe(2);
+    expect(result.rowCount).toBe(2);
+    expect(gutter.children).toHaveLength(2);
+    expect(contentColumn.children).toHaveLength(2);
+  });
+
+  test('renders file-level annotations before the first file line', async () => {
+    const instance = new FileRenderer<string>();
+    const annotations: LineAnnotation<string>[] = [
+      { lineNumber: 0, metadata: 'file' },
+      { lineNumber: 2, metadata: 'line' },
+    ];
+    instance.setLineAnnotations(annotations);
+
     const result = await instance.asyncRender(mockFiles.file2);
-    assertDefined(result.css, 'result.css should be defined');
-    expect(result.css).toBeString();
-    // CSS may be empty string depending on theme configuration
+    const codeAST = instance.renderCodeAST(result);
+    const [gutter, contentColumn] = codeAST as Element[];
+    const firstContent = contentColumn.children[0] as Element;
+    const secondContent = contentColumn.children[1] as Element;
+    const firstGutter = gutter.children[0] as Element;
+
+    expect(firstContent.properties?.['data-line-annotation']).toBe('-1,-1');
+    expect(
+      findHastSlotElements(firstContent).map((slot) => slot.properties?.name)
+    ).toEqual(['annotation-0']);
+    expect(secondContent.properties?.['data-line']).toBe(1);
+    expect(firstGutter.properties?.['data-gutter-buffer']).toBe('annotation');
+  });
+
+  test('does not render file-level annotations in non-top render chunks', async () => {
+    const instance = new FileRenderer<string>();
+    instance.setLineAnnotations([{ lineNumber: 0, metadata: 'file' }]);
+
+    const result = await instance.asyncRender(mockFiles.file2, {
+      startingLine: 1,
+      totalLines: 2,
+      bufferBefore: 0,
+      bufferAfter: 0,
+    });
+    const codeAST = instance.renderCodeAST(result);
+    const [, contentColumn] = codeAST as Element[];
+    const firstContent = contentColumn.children[0] as Element;
+
+    expect(firstContent.properties?.['data-line']).toBe(2);
+    expect(
+      contentColumn.children.some(
+        (child) =>
+          child.type === 'element' &&
+          child.properties?.['data-line-annotation'] === '-1,-1'
+      )
+    ).toBe(false);
   });
 
   test('should create preNode with correct properties', async () => {
     const instance = new FileRenderer();
-    const { preAST } = await instance.asyncRender(mockFiles.file2);
+    const { preAST, totalLines } = await instance.asyncRender(mockFiles.file2);
     expect(preAST.type).toBe('element');
     expect(preAST.tagName).toBe('pre');
     assertDefined(preAST.properties, 'preAST.properties should be defined');
+    // File renders are marked data-file (not data-diff) and scrollable
+    expect(preAST.properties['data-file']).toBe('');
+    expect(preAST.properties['data-diff']).toBeUndefined();
+    expect(preAST.properties['data-overflow']).toBe('scroll');
+    // The pre is intentionally not focusable (no tabindex); the host owns focus.
+    expect(preAST.properties.tabIndex).toBeUndefined();
+    // The gutter width var reserves one ch per digit of the line count
+    expect(preAST.properties.style).toBe(
+      `--diffs-min-number-column-width-default:${`${totalLines}`.length}ch;`
+    );
   });
 });

@@ -1,4 +1,5 @@
 import {
+  preloadFile,
   preloadFileDiff,
   preloadMultiFileDiff,
   preloadUnresolvedFile,
@@ -15,6 +16,8 @@ import { CUSTOM_HEADER_EXAMPLE } from '../_examples/CustomHeader/constants';
 import { CustomHeader } from '../_examples/CustomHeader/CustomHeader';
 import { CUSTOM_HUNK_SEPARATORS_EXAMPLE } from '../_examples/CustomHunkSeparators/constants';
 import { CustomHunkSeparators } from '../_examples/CustomHunkSeparators/CustomHunkSeparators';
+import { CUSTOM_SEARCH_PANEL_EXAMPLE } from '../_examples/CustomSearchPanel/constants';
+import { CustomSearchPanel } from '../_examples/CustomSearchPanel/CustomSearchPanel';
 import { DIFF_STYLES } from '../_examples/DiffStyles/constants';
 import { DiffStyles } from '../_examples/DiffStyles/DiffStyles';
 import { FONT_STYLES } from '../_examples/FontStyles/constants';
@@ -29,6 +32,9 @@ import { SPLIT_UNIFIED } from '../_examples/SplitUnified/constants';
 import { SplitUnified } from '../_examples/SplitUnified/SplitUnified';
 import { TOKEN_HOVER_EXAMPLE } from '../_examples/TokenHover/constants';
 import { TokenHover } from '../_examples/TokenHover/TokenHover';
+import { AgentDemoSection } from './AgentDemoSection';
+import { HighlightsBanner } from './HighlightsBanner';
+import { preloadAuiPrerenderedDiffs } from './preloadAuiDiffs';
 import { HeadingAnchors } from '@/components/docs/HeadingAnchors';
 import Footer from '@/components/Footer';
 import { Header } from '@/components/Header';
@@ -37,32 +43,48 @@ import { PierreCompanySection } from '@/components/PierreCompanySection';
 import type { ProductId } from '@/lib/product-config';
 
 const PRODUCT_ID: ProductId = 'diffs';
-
 export default function Home() {
   return (
     <WorkerPoolContext>
       <div className="mx-auto min-h-screen max-w-5xl px-5 xl:max-w-[80rem]">
         <Header className="-mb-[1px]" />
-        <Hero productId={PRODUCT_ID} />
-        <HeadingAnchors />
-        <section className="space-y-12 pb-8">
-          <SplitUnifiedSection />
-          <ShikiThemesSection />
-          <DiffStylesSection />
-          <FontStylesSection />
-          <CustomHunkSeparatorsSection />
-          <CustomHeaderSection />
-          <MergeConflictSection />
-          <AnnotationsSection />
-          <AcceptRejectSection />
-          <LineSelectionSection />
-          <TokenHoverSection />
-          <ArbitraryFilesSection />
-        </section>
-        <PierreCompanySection />
+        <main>
+          <Hero productId={PRODUCT_ID} />
+          <HeadingAnchors />
+          <section className="space-y-12 pb-8">
+            <HighlightsBanner />
+            <EditSection />
+            <SplitUnifiedSection />
+            <DiffStylesSection />
+            <MergeConflictSection />
+            <AnnotationsSection />
+            <AcceptRejectSection />
+            <LineSelectionSection />
+            <TokenHoverSection />
+
+            <hr />
+
+            <ShikiThemesSection />
+            <FontStylesSection />
+            <CustomHunkSeparatorsSection />
+            <CustomHeaderSection />
+            <CustomSearchPanelSection />
+            <ArbitraryFilesSection />
+          </section>
+          <PierreCompanySection />
+        </main>
         <Footer />
       </div>
     </WorkerPoolContext>
+  );
+}
+
+// Server-renders the embedded editor demo's diffs. We pick the live AUI
+// session and prerender each changed file's diff with the demo's default dark
+// theme so the card paints highlighted on first load and hydrates cleanly.
+async function EditSection() {
+  return (
+    <AgentDemoSection prerenderedDiffs={await preloadAuiPrerenderedDiffs()} />
   );
 }
 
@@ -94,6 +116,14 @@ async function CustomHeaderSection() {
   return (
     <CustomHeader
       prerenderedDiff={await preloadMultiFileDiff(CUSTOM_HEADER_EXAMPLE)}
+    />
+  );
+}
+
+async function CustomSearchPanelSection() {
+  return (
+    <CustomSearchPanel
+      prerenderedFile={await preloadFile(CUSTOM_SEARCH_PANEL_EXAMPLE)}
     />
   );
 }

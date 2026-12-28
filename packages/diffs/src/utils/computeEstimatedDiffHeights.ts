@@ -1,8 +1,8 @@
 import type {
   ChangeContent,
+  ExpandedHunksMap,
   FileDiffMetadata,
   Hunk,
-  HunkExpansionRegion,
   HunkSeparators,
   VirtualFileMetrics,
 } from '../types';
@@ -10,9 +10,11 @@ import {
   getVirtualFileHeaderRegion,
   getVirtualFilePaddingBottom,
 } from './computeVirtualFileMetrics';
+import { endsWithNewline } from './endsWithNewline';
 import {
   getExpandedRegion,
   getLeadingHunkSeparatorLayout,
+  getTrailingExpandedRegion,
   getTrailingHunkSeparatorLayout,
 } from './virtualDiffLayout';
 
@@ -22,8 +24,14 @@ export interface ComputeEstimatedDiffHeightsOptions {
   disableFileHeader: boolean;
   hunkSeparators: HunkSeparators;
   expandUnchanged: boolean;
-  expandedHunks: Map<number, HunkExpansionRegion> | true | undefined;
+  expandedHunks: ExpandedHunksMap | true | undefined;
   collapsedContextThreshold: number;
+  canHydratePartialDiff: boolean;
+  // Count the row for the empty line after the final newline; see
+  // DiffRowCursorOptions.includeTrailingNewline.
+  includeTrailingNewline?: boolean;
+  // Count the "No newline at end of file" marker rows.
+  showNoNewlineMarkers?: boolean;
 }
 
 export interface EstimatedDiffHeights {
@@ -41,6 +49,9 @@ export function computeEstimatedDiffHeights({
   expandUnchanged,
   expandedHunks: configuredExpandedHunks,
   collapsedContextThreshold,
+  canHydratePartialDiff,
+  includeTrailingNewline = false,
+  showNoNewlineMarkers = true,
 }: ComputeEstimatedDiffHeightsOptions): EstimatedDiffHeights {
   let splitHeight = getVirtualFileHeaderRegion(metrics, disableFileHeader);
   let unifiedHeight = splitHeight;
@@ -80,18 +91,23 @@ export function computeEstimatedDiffHeights({
     splitHeight += hunk.splitLineCount * metrics.lineHeight;
     unifiedHeight += hunk.unifiedLineCount * metrics.lineHeight;
 
-    const metadataLineCounts = getNoNewlineMetadataLineCounts(hunk);
-    splitHeight += metadataLineCounts.split * metrics.lineHeight;
-    unifiedHeight += metadataLineCounts.unified * metrics.lineHeight;
+    if (showNoNewlineMarkers) {
+      const metadataLineCounts = getNoNewlineMetadataLineCounts(hunk);
+      splitHeight += metadataLineCounts.split * metrics.lineHeight;
+      unifiedHeight += metadataLineCounts.unified * metrics.lineHeight;
+    }
 
-    if (hunkIndex === finalHunkIndex && hasFinalCollapsedHunk(fileDiff)) {
-      const trailingRegion = getExpandedRegion({
-        isPartial: fileDiff.isPartial,
-        rangeSize: getTrailingRangeSize(fileDiff, hunk),
-        expandedHunks,
-        hunkIndex: fileDiff.hunks.length,
-        collapsedContextThreshold,
-      });
+    const trailingRegion =
+      hunkIndex === finalHunkIndex
+        ? getTrailingExpandedRegion({
+            fileDiff,
+            hunkIndex,
+            expandedHunks,
+            collapsedContextThreshold,
+            errorPrefix: 'computeEstimatedDiffHeights',
+          })
+        : undefined;
+    if (trailingRegion != null) {
       const trailingExpandedHeight =
         (trailingRegion.fromStart + trailingRegion.fromEnd) *
         metrics.lineHeight;
@@ -107,6 +123,28 @@ export function computeEstimatedDiffHeights({
         splitHeight += separatorHeight;
         unifiedHeight += separatorHeight;
       }
+    } else if (
+      hunkIndex === finalHunkIndex &&
+      fileDiff.isPartial &&
+      canHydratePartialDiff
+    ) {
+      const separatorHeight =
+        getTrailingHunkSeparatorLayout({
+          type: hunkSeparators,
+          metrics,
+        })?.totalHeight ?? 0;
+      splitHeight += separatorHeight;
+      unifiedHeight += separatorHeight;
+    }
+
+    if (
+      includeTrailingNewline &&
+      hunkIndex === finalHunkIndex &&
+      (trailingRegion?.collapsedLines ?? 0) === 0 &&
+      endsWithNewline(fileDiff, 'additions')
+    ) {
+      splitHeight += metrics.lineHeight;
+      unifiedHeight += metrics.lineHeight;
     }
   }
 
@@ -139,7 +177,6 @@ function getNoNewlineMetadataLineCounts(hunk: Hunk): {
 
   return getChangeNoNewlineMetadataLineCounts(hunk, lastContent);
 }
-
 function getChangeNoNewlineMetadataLineCounts(
   hunk: Hunk,
   content: ChangeContent
@@ -154,39 +191,4 @@ function getChangeNoNewlineMetadataLineCounts(
   const split = splitDeletionHasMetadata || splitAdditionHasMetadata ? 1 : 0;
 
   return { split, unified };
-}
-
-function hasFinalCollapsedHunk(fileDiff: FileDiffMetadata): boolean {
-  const lastHunk = fileDiff.hunks.at(-1);
-  if (
-    lastHunk == null ||
-    fileDiff.isPartial ||
-    fileDiff.additionLines.length === 0 ||
-    fileDiff.deletionLines.length === 0
-  ) {
-    return false;
-  }
-
-  return (
-    lastHunk.additionLineIndex + lastHunk.additionCount <
-      fileDiff.additionLines.length ||
-    lastHunk.deletionLineIndex + lastHunk.deletionCount <
-      fileDiff.deletionLines.length
-  );
-}
-
-function getTrailingRangeSize(fileDiff: FileDiffMetadata, hunk: Hunk): number {
-  const additionRemaining =
-    fileDiff.additionLines.length -
-    (hunk.additionLineIndex + hunk.additionCount);
-  const deletionRemaining =
-    fileDiff.deletionLines.length -
-    (hunk.deletionLineIndex + hunk.deletionCount);
-
-  if (additionRemaining !== deletionRemaining) {
-    throw new Error(
-      `computeEstimatedDiffHeights: trailing context mismatch (additions=${additionRemaining}, deletions=${deletionRemaining}) for ${fileDiff.name}`
-    );
-  }
-  return Math.min(additionRemaining, deletionRemaining);
 }

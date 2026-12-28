@@ -1,3 +1,4 @@
+import { prepareFileTreeInput } from '@pierre/trees';
 import {
   preloadFileTree,
   serializeFileTreeSsrPayload,
@@ -7,8 +8,16 @@ import type { FileTreePathOptions } from '@trees/_lib/fileTreePathOptions';
 import { readSettingsCookies } from '../_components/readSettingsCookies';
 import { DragAndDropDemoClient } from '../_demos/DragAndDropDemoClient';
 import { createPresortedPreparedInput } from '../_lib/createPresortedPreparedInput';
+import { pageMetadata } from '@/lib/page-metadata';
 
-const DRAG_AND_DROP_DEMO_PATHS = [
+export const metadata = pageMetadata({
+  title: 'Drag and drop demo — Pierre Trees',
+  description:
+    'Pointer and touch drag-and-drop in @pierre/trees, moving files and folders within a virtualized tree with live drop-target feedback.',
+  path: '/trees-dev/drag-and-drop',
+});
+
+const DRAG_AND_DROP_DEMO_PATHS = prepareFileTreeInput([
   'assets/images/social/banner.png',
   'assets/images/social/logo.png',
   'docs/guides/faq.md',
@@ -23,7 +32,7 @@ const DRAG_AND_DROP_DEMO_PATHS = [
   ),
   'package.json',
   'README.md',
-] as const;
+]).paths;
 
 const DRAG_AND_DROP_PREPARED_INPUT = createPresortedPreparedInput(
   DRAG_AND_DROP_DEMO_PATHS
@@ -58,6 +67,7 @@ export default async function TreesDevDragAndDropPage() {
 
   const payload = preloadFileTree({
     ...sharedOptions,
+    paths: undefined,
     dragAndDrop: true,
     id: 'trees-drag-and-drop',
     preparedInput: DRAG_AND_DROP_PREPARED_INPUT,

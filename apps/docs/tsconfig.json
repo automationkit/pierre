@@ -10,21 +10,25 @@
   "exclude": ["node_modules", ".next"],
   "references": [
     {
+      "path": "../../packages/pipes/tsconfig.json"
+    },
+    {
+      "path": "../../packages/highlights/tsconfig.json"
+    },
+    {
       "path": "../../packages/diffs/tsconfig.json"
     },
     {
       "path": "../../packages/trees/tsconfig.json"
     },
     {
-      "path": "../../packages/truncate/tsconfig.json"
-    },
-    {
-      "path": "../../packages/storage-elements-next/tsconfig.json"
+      "path": "../../packages/words/tsconfig.json"
     }
   ],
   "compilerOptions": {
     "target": "ES2017",
     "lib": ["dom", "dom.iterable", "esnext"],
+    "types": ["bun"],
     "allowJs": true,
     "allowArbitraryExtensions": true,
     "skipLibCheck": true,

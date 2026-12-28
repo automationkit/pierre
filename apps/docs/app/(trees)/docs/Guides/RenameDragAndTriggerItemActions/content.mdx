@@ -1,39 +1,38 @@
 ### Rename, drag, and trigger item actions
 
-This guide covers the main row-level editing workflows: rename first, drag and
-drop second, and optional command surfaces such as context menus after that.
-Every callback stays path-first.
-
-#### Start with direct row actions
-
-The core row workflows are:
-
-1. rename in place
-2. drag and drop
-3. optional context-menu commands
-
-Teach those flows before you reach for a generic mutation inventory. Users care
-about which path moved, which path was renamed, and which row stays focused
-next.
+Enable the actions your app supports. The tree updates paths in memory. Use
+[mutation events](#vanilla-api-subscriptions-and-external-systems) to persist a
+completed edit.
 
 #### Rename items in place
 
-Enable `renaming` when users should be able to rename rows inline. The common
-policy hooks are:
+Enable `renaming` when users must rename rows inline. The common policy hooks
+are:
 
 - `canRename(item)` to block protected files or folders
-- `onRename(event)` to react to the final path change
-- `onError(error)` to surface invalid rename attempts
+- `onRename(event)` to observe a validated rename before the model moves the
+  item
+- `onError(error)` to show invalid rename attempts
 
-The rename event reports the source path, the destination path, and whether the
-renamed item was a folder.
+`onRename` receives `sourcePath`, `destinationPath` and `isFolder`. For
+directories, `canRename` and `onRename` omit the trailing slash. The resulting
+move event uses canonical directory paths with the slash.
 
 <DocsCodeExample {...RENAME_DRAG_RENAME} />
 
+For a temporary item, call `startRenaming(path, { removeIfCanceled: true })`.
+Canceling or submitting an empty name removes that item. A move carries the edit
+to its new path. Removing or replacing the item ends the edit without changing
+its replacement.
+
+`resetPaths()` ends temporary edits and active drags. An ordinary rename
+survives a reset only if the same path and item kind still exist. Use
+`onMutation('move', handler)` to observe a completed rename.
+
 #### Move items with drag and drop
 
-Enable `dragAndDrop` when users should move files or folders directly in the
-tree. The practical hooks are:
+Enable `dragAndDrop` when users must move files or folders directly in the tree.
+The practical hooks are:
 
 - `canDrag(paths)` to lock specific paths
 - `canDrop(event)` to reject invalid destinations
@@ -42,45 +41,55 @@ tree. The practical hooks are:
 
 <DocsCodeExample {...RENAME_DRAG_DRAG_AND_DROP} />
 
-Drop callbacks report dragged paths plus the resolved target shape. They do not
-ask you to reverse-engineer DOM rows.
+By default a closed folder opens after 800 ms of hovering during a drag. Set
+`dragAndDrop.openOnDropDelay` in milliseconds, or use `0` to disable it.
 
-#### Combine rename and drag safely
-
-A common editable project tree enables both `renaming` and `dragAndDrop`, then
-adds policy guards for protected paths.
-
-Typical rules include:
-
-- block rename for root config files such as `package.json`
-- reject drops into generated directories such as `dist/`
-- surface rename and drop failures outside the tree instead of failing silently
+`canDrop` receives `draggedPaths` and `target`. Check `target.kind` for
+`'directory'` or `'root'`. `directoryPath` is the destination, or `null` at the
+root. `hoveredPath` identifies the row and `flattenedSegmentPath` the individual
+folder under the pointer in a combined row. `onDropComplete` also reports
+`operation` (`'move'` or `'batch'`). When both a folder and its child are
+selected, dragging them moves the subtree once.
 
 #### Add a context menu as an optional command surface
 
-Context menus are secondary command surfaces over the same model. Keep rename
-and drag available without requiring the menu.
+Choose `composition.contextMenu.triggerMode` to open the menu with
+`'right-click'` (default), a `'button'` or `'both'`. In button modes,
+`buttonVisibility` defaults to `'when-needed'`. Choose `'always'` to show an
+affordance on each row.
 
-In React, the wrapper can render menu content for you:
+In React, close the menu with `restoreFocus: false` before handing focus to the
+rename input.
 
 <DocsCodeExample {...RENAME_DRAG_CONTEXT_MENU} />
 
-In vanilla, use `composition.contextMenu.render` when you want to provide the
-menu element directly from the runtime config.
+In vanilla, use `composition.contextMenu.render` to supply the menu element
+directly from the runtime config. A renderer, `onOpen` or `onClose` enables the
+menu by default. Set `composition.contextMenu.enabled` to `false` to disable it
+while keeping those callbacks.
 
-#### Keep keyboard and focus behavior predictable
+In React, supplying `renderContextMenu` enables the menu for that view even when
+the model's menu is disabled. Omit the prop to use the model's setting.
 
-The focused row is the anchor for rename and keyboard-invoked commands. Opening
-and closing a menu should restore focus predictably, and keyboard users should
-still be able to reach the main actions without relying on pointer-only
-gestures.
+`onOpen(item, context)` and `render(item, context)` receive the row's `path`,
+`name` and `kind`, plus `context.anchorElement` and `context.anchorRect` for
+positioning. Use `context.close()` to dismiss the menu and
+`context.restoreFocus()` to explicitly return focus. `onClose()` runs on
+dismissal.
 
-#### The tree owns the interaction surface. Your app owns persistence.
+If a menu library renders the interactive surface through a portal, set
+`data-file-tree-context-menu-root="true"` on that portal's menu root. This keeps
+clicks inside the menu from counting as outside clicks.
 
-Trees emits path-based rename and drop events. Your app decides whether to
-persist those changes to a server, local state, or another boundary. Keep that
-separation clear.
+#### Lock window scroll while a menu is open
 
-If you need the shared vocabulary behind those events, read
-[Shared concepts](#shared-concepts-mutation-vocabulary). For runtime lookup,
-jump to [React API](#react-api) or [Vanilla API](#vanilla-api).
+Trees locks its own pane. If a portaled menu is fixed to the viewport, scrolling
+the page can move the row away from the menu. For a non-modal menu, lock the
+page on mount and restore it on unmount. Skip this step when your menu library
+already locks scrolling.
+
+<DocsCodeExample {...RENAME_DRAG_SCROLL_LOCK} />
+
+For keyboard access, users can open the menu with Shift + F10 and dismiss it
+with Escape. See
+[all shortcuts](#navigate-selection-focus-and-search-keyboard-shortcuts).

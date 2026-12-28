@@ -2,6 +2,7 @@ import { DEFAULT_THEMES } from '@pierre/diffs';
 import type { PreloadMultiFileDiffOptions } from '@pierre/diffs/ssr';
 
 import { CustomScrollbarCSS } from '@/components/CustomScrollbarCSS';
+import { DEFAULT_PARSE_DIFF_OPTIONS } from '@/lib/preferredDiffLib';
 
 // Restyle the built-in line-info-basic separator to resemble the old custom
 // example without supplying custom separator markup.
@@ -165,22 +166,25 @@ function createTaskSummarySource(version: 'old' | 'new'): string {
   return lines.join('\n');
 }
 
-export const CUSTOM_HUNK_SEPARATORS_EXAMPLE: PreloadMultiFileDiffOptions<undefined> =
-  {
-    oldFile: {
-      name: 'task-summary.ts',
-      contents: createTaskSummarySource('old'),
-    },
-    newFile: {
-      name: 'task-summary.ts',
-      contents: createTaskSummarySource('new'),
-    },
-    options: {
-      theme: DEFAULT_THEMES,
-      themeType: 'dark',
-      diffStyle: 'split',
-      expansionLineCount: 5,
-      hunkSeparators: 'line-info',
-      unsafeCSS: CustomScrollbarCSS,
-    },
-  };
+export const CUSTOM_HUNK_SEPARATORS_EXAMPLE: PreloadMultiFileDiffOptions<
+  undefined,
+  undefined
+> = {
+  oldFile: {
+    name: 'task-summary.ts',
+    contents: createTaskSummarySource('old'),
+  },
+  newFile: {
+    name: 'task-summary.ts',
+    contents: createTaskSummarySource('new'),
+  },
+  options: {
+    parseDiffOptions: DEFAULT_PARSE_DIFF_OPTIONS,
+    theme: DEFAULT_THEMES,
+    themeType: 'dark',
+    diffStyle: 'split',
+    expansionLineCount: 5,
+    hunkSeparators: 'line-info',
+    unsafeCSS: CustomScrollbarCSS,
+  },
+};

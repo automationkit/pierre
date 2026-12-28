@@ -17,48 +17,132 @@ import {
 } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 
+import type {
+  Editor,
+  EditorChangeEvent,
+  EditorOptions,
+  EditorType,
+} from '../edit';
 import {
   areOptionsEqual,
   CodeView as CodeViewClass,
   type CodeViewCoordinator,
+  type CodeViewCreateEditorOptions,
+  type CodeViewDiffItem,
+  type CodeViewFileItem,
   type CodeViewItem,
+  type CodeViewItemEditCompleteEventMap,
+  type CodeViewItemEditCompleteHandler,
   type CodeViewLineSelection,
+  type CodeViewMode,
+  type CodeViewModeItemMap,
+  type CodeViewOpenSearchOptions,
   type CodeViewOptions,
-  type CodeViewRenderedItem,
+  type CodeViewScrollBehavior,
   type CodeViewScrollTarget,
+  type CodeViewSlotSnapshot,
   type DiffLineAnnotation,
+  type FileContents,
+  type FileDiffMetadata,
   type GetHoveredLineResult,
   type LineAnnotation,
+  type ScrollAnchor,
 } from '../index';
-import { areManagedSnapshotsEqual } from '../utils/areManagedSnapshotsEqual';
+import { getCodeViewItemRenderData } from '../utils/getCodeViewItemRenderData';
+import { useCreateEditor } from './EditContext';
+import type { SearchPanelRenderer } from './types';
+import { assignRef } from './utils/assignRef';
 import { renderDiffChildren } from './utils/renderDiffChildren';
 import { renderFileChildren } from './utils/renderFileChildren';
+import { renderSearchPanelPortal } from './utils/useSearchPanel';
 import { useStableCallback } from './utils/useStableCallback';
 import { WorkerPoolContext } from './WorkerPoolContext';
 
-const useIsometricEffect =
+export type { CodeViewItemEditCompleteHandler };
+
+const useIsomorphicLayoutEffect =
   typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 type CodeViewGutterUtilityGetter =
   | (() => GetHoveredLineResult<'file'> | undefined)
   | (() => GetHoveredLineResult<'diff'> | undefined);
 
-interface CodeViewBaseProps<LAnnotation> {
-  options?: CodeViewOptions<LAnnotation>;
+export type CodeViewAnnotationArgs<LAnnotation> =
+  | [
+      annotation: LineAnnotation<LAnnotation>,
+      file: FileContents,
+      item: CodeViewFileItem<LAnnotation>,
+    ]
+  | [
+      annotation: DiffLineAnnotation<LAnnotation>,
+      fileDiff: FileDiffMetadata,
+      item: CodeViewDiffItem<LAnnotation>,
+    ];
+
+export type CodeViewReactOptions<LAnnotation, Caret> = Omit<
+  CodeViewOptions<LAnnotation, Caret>,
+  'controlledSelection' | 'createEditor' | 'onSelectedLinesChange'
+>;
+
+interface CodeViewBaseProps<LAnnotation, Caret> {
+  renderSearchPanel?: SearchPanelRenderer;
+  options?: CodeViewReactOptions<LAnnotation, Caret>;
+  /**
+   * Creation-time options passed to the nearest EditProvider factory.
+   * CodeView supplies its item-specific change callback.
+   */
+  editorOptions?: Omit<
+    EditorOptions<EditorType, LAnnotation, Caret>,
+    'onChange'
+  >;
+  /** Resolve an in-memory retention key for an item's draft and undo history. */
+  getEditStateKey?(item: CodeViewItem<LAnnotation>): string | undefined;
   className?: string;
   style?: CSSProperties;
+  /**
+   * Ref to the scroll container element. A callback ref follows the React 18
+   * protocol: it is called with the element on mount and with `null` on
+   * unmount. A cleanup function returned from the callback (the React 19
+   * form) is ignored, so release resources on the `null` call or use a ref
+   * object.
+   */
   containerRef?: Ref<HTMLDivElement>;
   disableWorkerPool?: boolean;
   selectedLines?: CodeViewLineSelection | null;
   onSelectedLinesChange?(selection: CodeViewLineSelection | null): void;
-  onScroll?(scrollTop: number, viewer: CodeViewClass<LAnnotation>): void;
+  onScroll?(scrollTop: number, viewer: CodeViewClass<LAnnotation, Caret>): void;
+  /** Render a non-virtualized node at the very start of the scroll content,
+   * before the first item. Always rendered; scrolls with the content. */
+  renderCodeViewHeader?(): ReactNode;
+  /** Render a non-virtualized node at the very end of the scroll content, after
+   * the last item. Always rendered; scrolls with the content. */
+  renderCodeViewFooter?(): ReactNode;
+  /**
+   * Called with the editor's `EditorChangeEvent` and the owning item on every
+   * document change. Do not feed it directly back into the controlled item,
+   * which can create update loops.
+   */
+  onItemEditChange?(
+    event: EditorChangeEvent<EditorType, LAnnotation, Caret>,
+    item: CodeViewItem<LAnnotation>
+  ): void;
+  /**
+   * Called once when an edit session ends: edit turned off, the item removed,
+   * or the CodeView unmounted (where the result is not installed). Collapse
+   * suspends the session instead of completing it. `nextItem` is the accepted
+   * replacement CodeView built from `item`: the event's completed
+   * `file`/`fileDiff` and annotations, `edit: false`, and a bumped `version`.
+   * Return `'accept'` to install the edit — CodeView applies `nextItem` through
+   * the item update path when the item still exists, and a controlled owner
+   * puts the same `nextItem` into its state — or `'reject'` to revert. The event
+   * is frozen; re-key the accepted value in place before accepting.
+   */
+  onItemEditComplete?: CodeViewItemEditCompleteHandler<LAnnotation, Caret>;
   renderCustomHeader?(item: CodeViewItem<LAnnotation>): ReactNode;
   renderHeaderPrefix?(item: CodeViewItem<LAnnotation>): ReactNode;
+  renderHeaderFilenameSuffix?(item: CodeViewItem<LAnnotation>): ReactNode;
   renderHeaderMetadata?(item: CodeViewItem<LAnnotation>): ReactNode;
-  renderAnnotation?(
-    annotation: LineAnnotation<LAnnotation> | DiffLineAnnotation<LAnnotation>,
-    item: CodeViewItem<LAnnotation>
-  ): ReactNode;
+  renderAnnotation?(...args: CodeViewAnnotationArgs<LAnnotation>): ReactNode;
   renderGutterUtility?(
     getHoveredLine: CodeViewGutterUtilityGetter,
     item: CodeViewItem<LAnnotation>
@@ -67,64 +151,88 @@ interface CodeViewBaseProps<LAnnotation> {
 
 export interface ControlledCodeViewProps<
   LAnnotation,
-> extends CodeViewBaseProps<LAnnotation> {
+  Caret,
+> extends CodeViewBaseProps<LAnnotation, Caret> {
   items: readonly CodeViewItem<LAnnotation>[];
   initialItems?: never;
 }
 
 export interface UncontrolledCodeViewProps<
   LAnnotation,
-> extends CodeViewBaseProps<LAnnotation> {
+  Caret,
+> extends CodeViewBaseProps<LAnnotation, Caret> {
   // Seeds the imperative CodeView instance once. Later item changes should go
   // through the ref API instead of being reconciled from React props.
   initialItems?: readonly CodeViewItem<LAnnotation>[];
   items?: never;
 }
 
-export type CodeViewProps<LAnnotation = undefined> =
-  | ControlledCodeViewProps<LAnnotation>
-  | UncontrolledCodeViewProps<LAnnotation>;
+export type CodeViewProps<LAnnotation, Caret> =
+  | ControlledCodeViewProps<LAnnotation, Caret>
+  | UncontrolledCodeViewProps<LAnnotation, Caret>;
 
-export interface CodeViewHandle<LAnnotation> {
+export interface CodeViewHandle<LAnnotation, Caret> {
   addItems(items: readonly CodeViewItem<LAnnotation>[]): void;
   getItem(id: string): CodeViewItem<LAnnotation> | undefined;
+  removeItem(id: string): boolean;
   updateItem(item: CodeViewItem<LAnnotation>): boolean;
   updateItemId(oldId: string, newId: string): boolean;
   scrollTo(target: CodeViewScrollTarget): void;
+  captureScrollAnchor(): ScrollAnchor | undefined;
+  scrollToAnchor(anchor: ScrollAnchor, behavior?: CodeViewScrollBehavior): void;
+  cancelScroll(): void;
   setSelectedLines(selection: CodeViewLineSelection | null): void;
   getSelectedLines(): CodeViewLineSelection | null;
   clearSelectedLines(): void;
-  getInstance(): CodeViewClass<LAnnotation> | undefined;
+  getEditor(
+    id: string
+  ):
+    | Editor<'file', LAnnotation, Caret>
+    | Editor<'file-diff', LAnnotation, Caret>
+    | undefined;
+  getInstance(): CodeViewClass<LAnnotation, Caret> | undefined;
+  openSearch(options?: CodeViewOpenSearchOptions): void;
+  closeSearch(): void;
+  isSearchOpen(): boolean;
+  navigateSearch(direction: 'next' | 'previous'): void;
 }
 
-type CodeViewComponent = <LAnnotation = undefined>(
-  props: CodeViewProps<LAnnotation> & {
-    ref?: React.Ref<CodeViewHandle<LAnnotation>>;
+type CodeViewComponent = <LAnnotation = undefined, Caret = undefined>(
+  props: CodeViewProps<LAnnotation, Caret> & {
+    ref?: React.Ref<CodeViewHandle<LAnnotation, Caret>>;
   }
 ) => React.JSX.Element;
 
-type SlotPortalsComponent = <LAnnotation = undefined>(
-  props: SlotPortalsProps<LAnnotation>
+type SlotPortalsComponent = <LAnnotation, Caret>(
+  props: SlotPortalsProps<LAnnotation, Caret>
 ) => React.JSX.Element;
 
-interface ManagedContentStore<LAnnotation> {
-  getSnapshot(): CodeViewRenderedItem<LAnnotation>[] | undefined;
-  publish(snapshot: CodeViewRenderedItem<LAnnotation>[] | undefined): void;
+type DiffItemSlotsComponent = <LAnnotation, Caret>(
+  props: DiffItemSlotsProps<LAnnotation, Caret>
+) => ReactNode;
+
+type FileItemSlotsComponent = <LAnnotation, Caret>(
+  props: FileItemSlotsProps<LAnnotation, Caret>
+) => ReactNode;
+
+interface ManagedContentStore<LAnnotation, Caret> {
+  getSnapshot(): CodeViewSlotSnapshot<LAnnotation, Caret> | undefined;
+  publish(snapshot: CodeViewSlotSnapshot<LAnnotation, Caret> | undefined): void;
   subscribe(listener: () => void): () => void;
 }
 
-interface CachedDataRef<LAnnotation> {
-  instance: CodeViewClass<LAnnotation> | undefined;
+interface CachedDataRef<LAnnotation, Caret> {
+  instance: CodeViewClass<LAnnotation, Caret> | undefined;
   items: readonly CodeViewItem<LAnnotation>[] | undefined;
   controlled: boolean;
-  managedOptions: CodeViewOptions<LAnnotation> | undefined;
+  managedOptions: CodeViewOptions<LAnnotation, Caret> | undefined;
   disableFlushSync: boolean;
-  slotCoordinator: CodeViewCoordinator<LAnnotation> | undefined;
+  slotCoordinator: CodeViewCoordinator<LAnnotation, Caret> | undefined;
 }
 
-function createDefaultCache<LAnnotation>(
+function createDefaultCache<LAnnotation, Caret>(
   controlled: boolean
-): CachedDataRef<LAnnotation> {
+): CachedDataRef<LAnnotation, Caret> {
   return {
     instance: undefined,
     items: undefined,
@@ -135,31 +243,41 @@ function createDefaultCache<LAnnotation>(
   };
 }
 
-function CodeViewInner<LAnnotation = undefined>(
-  props: CodeViewProps<LAnnotation>,
-  ref: React.ForwardedRef<CodeViewHandle<LAnnotation>>
+function CodeViewInner<LAnnotation = undefined, Caret = undefined>(
+  props: CodeViewProps<LAnnotation, Caret>,
+  ref: React.ForwardedRef<CodeViewHandle<LAnnotation, Caret>>
 ): React.JSX.Element {
   const {
     className,
     containerRef,
     disableWorkerPool = false,
+    renderSearchPanel,
+    editorOptions,
+    getEditStateKey,
     initialItems,
     items: controlledItems,
+    onItemEditChange,
+    onItemEditComplete,
     onScroll,
     onSelectedLinesChange,
     options,
     renderAnnotation,
+    renderCodeViewFooter,
+    renderCodeViewHeader,
     renderCustomHeader,
     renderGutterUtility,
+    renderHeaderFilenameSuffix,
     renderHeaderMetadata,
     renderHeaderPrefix,
     selectedLines,
     style,
   } = props;
+  const hasSearchPanelRenderer = renderSearchPanel != null;
   const controlled = controlledItems !== undefined;
+  const contextCreateEditor = useCreateEditor<LAnnotation, Caret>();
   const poolManager = useContext(WorkerPoolContext);
-  const cachedDataRef = useRef<CachedDataRef<LAnnotation>>(
-    createDefaultCache<LAnnotation>(controlled)
+  const cachedDataRef = useRef<CachedDataRef<LAnnotation, Caret>>(
+    createDefaultCache<LAnnotation, Caret>(controlled)
   );
   const hasCustomHeader = renderCustomHeader != null;
   const hasAnnotationRenderer = renderAnnotation != null;
@@ -167,9 +285,10 @@ function CodeViewInner<LAnnotation = undefined>(
   const hasHeaderRenderers =
     hasCustomHeader ||
     renderHeaderPrefix != null ||
+    renderHeaderFilenameSuffix != null ||
     renderHeaderMetadata != null;
-  const hasRenderers =
-    hasHeaderRenderers || hasAnnotationRenderer || hasGutterRenderer;
+  const hasCodeViewHeader = renderCodeViewHeader != null;
+  const hasCodeViewFooter = renderCodeViewFooter != null;
   const emitSelectedLinesChange = useStableCallback(
     (selection: CodeViewLineSelection | null) => {
       onSelectedLinesChange?.(selection);
@@ -177,28 +296,97 @@ function CodeViewInner<LAnnotation = undefined>(
   );
   const controlledSelection = selectedLines !== undefined;
 
+  // Keep the adapter stable so provider and editor-option changes affect the
+  // next item edit session without forcing CodeView to reconcile active editors.
+  const createEditor = useStableCallback(
+    <EType extends EditorType>(
+      editorType: EType,
+      options: CodeViewCreateEditorOptions<EType, LAnnotation, Caret>,
+      editStateKey?: string
+    ): Editor<EType, LAnnotation, Caret> => {
+      if (contextCreateEditor == null) {
+        throw new Error('CodeView: EditContext is not attached');
+      }
+
+      const resolvedOptions = {
+        ...editorOptions,
+        ...options,
+        onFocus: () => {
+          options.onFocus();
+          editorOptions?.onFocus?.();
+        },
+        onBlur: () => {
+          options.onBlur();
+          editorOptions?.onBlur?.();
+        },
+        onRender: () => {
+          options.onRender();
+          editorOptions?.onRender?.();
+        },
+      } as EditorOptions<EType, LAnnotation, Caret>;
+      const editor = contextCreateEditor(
+        editorType,
+        resolvedOptions,
+        editStateKey
+      );
+      return editor;
+    }
+  );
+  const emitItemEditChange = useStableCallback(
+    (
+      event: EditorChangeEvent<EditorType, LAnnotation, Caret>,
+      item: CodeViewItem<LAnnotation>
+    ) => {
+      onItemEditChange?.(event, item);
+    }
+  );
+  const emitItemEditComplete = useStableCallback(
+    <TMode extends CodeViewMode>(
+      event: CodeViewItemEditCompleteEventMap<LAnnotation, Caret>[TMode],
+      item: CodeViewModeItemMap<LAnnotation>[TMode],
+      nextItem: CodeViewModeItemMap<LAnnotation>[TMode]
+    ) => onItemEditComplete?.(event, item, nextItem) ?? 'reject'
+  );
+
   const managedOptions = useMemo(
     () =>
       createManagedCodeViewOptions({
         options,
         hasCustomHeader,
         hasGutterRenderer,
+        hasCodeViewHeader,
+        hasCodeViewFooter,
         onSelectedLinesChange:
           onSelectedLinesChange != null ? emitSelectedLinesChange : undefined,
         controlledSelection,
+        getEditStateKey,
+        createEditor: contextCreateEditor != null ? createEditor : undefined,
+        onItemEditChange:
+          onItemEditChange != null ? emitItemEditChange : undefined,
+        onItemEditComplete:
+          onItemEditComplete != null ? emitItemEditComplete : undefined,
       }),
     [
-      options,
+      contextCreateEditor,
+      controlledSelection,
+      createEditor,
+      emitItemEditChange,
+      emitItemEditComplete,
+      emitSelectedLinesChange,
+      hasCodeViewFooter,
+      hasCodeViewHeader,
       hasCustomHeader,
       hasGutterRenderer,
+      getEditStateKey,
+      onItemEditChange,
+      onItemEditComplete,
       onSelectedLinesChange,
-      emitSelectedLinesChange,
-      controlledSelection,
+      options,
     ]
   );
 
-  const [slotContentStore] = useState<ManagedContentStore<LAnnotation>>(() =>
-    createSlotContentStore()
+  const [slotContentStore] = useState<ManagedContentStore<LAnnotation, Caret>>(
+    () => createSlotContentStore()
   );
   const [, forceUpdate] = useState<unknown>({});
 
@@ -211,9 +399,12 @@ function CodeViewInner<LAnnotation = undefined>(
       (node == null ||
         node !== cachedDataRef.current.instance.getContainerElement())
     ) {
+      cachedDataRef.current.disableFlushSync = true;
       cachedDataRef.current.instance.cleanUp();
       slotContentStore.publish(undefined);
-      cachedDataRef.current = createDefaultCache<LAnnotation>(controlled);
+      cachedDataRef.current = createDefaultCache<LAnnotation, Caret>(
+        controlled
+      );
     }
 
     // If our node matches the existing node then we should not attempt to
@@ -224,7 +415,7 @@ function CodeViewInner<LAnnotation = undefined>(
       node != null &&
       node !== cachedDataRef.current.instance?.getContainerElement()
     ) {
-      cachedDataRef.current.instance = new CodeViewClass<LAnnotation>(
+      cachedDataRef.current.instance = new CodeViewClass<LAnnotation, Caret>(
         managedOptions,
         !disableWorkerPool ? poolManager : undefined,
         true
@@ -232,15 +423,11 @@ function CodeViewInner<LAnnotation = undefined>(
       cachedDataRef.current.instance.setup(node);
     }
 
-    if (typeof containerRef === 'function') {
-      containerRef(node);
-    } else if (containerRef != null) {
-      containerRef.current = node;
-    }
+    assignRef(containerRef, node);
   });
 
   const onSnapshotChange = useStableCallback(
-    (snapshot: CodeViewRenderedItem<LAnnotation>[] | undefined) => {
+    (snapshot: CodeViewSlotSnapshot<LAnnotation, Caret> | undefined) => {
       if (cachedDataRef.current.disableFlushSync) {
         slotContentStore.publish(snapshot);
       } else {
@@ -251,12 +438,22 @@ function CodeViewInner<LAnnotation = undefined>(
     }
   );
 
-  const slotCoordinator: CodeViewCoordinator<LAnnotation> | undefined =
+  const slotCoordinator: CodeViewCoordinator<LAnnotation, Caret> | undefined =
     useMemo(() => {
-      if (!hasHeaderRenderers && !hasAnnotationRenderer && !hasGutterRenderer) {
+      // A coordinator is needed whenever React portals anything — per-item
+      // slots, header, footer, and search panel
+      if (
+        !hasSearchPanelRenderer &&
+        !hasHeaderRenderers &&
+        !hasAnnotationRenderer &&
+        !hasGutterRenderer &&
+        !hasCodeViewHeader &&
+        !hasCodeViewFooter
+      ) {
         return undefined;
       } else {
         return {
+          hasSearchPanelRenderer,
           hasHeaderRenderers,
           hasAnnotationRenderer,
           hasGutterRenderer,
@@ -265,18 +462,21 @@ function CodeViewInner<LAnnotation = undefined>(
       }
     }, [
       onSnapshotChange,
+      hasSearchPanelRenderer,
       hasAnnotationRenderer,
       hasGutterRenderer,
       hasHeaderRenderers,
+      hasCodeViewHeader,
+      hasCodeViewFooter,
     ]);
 
-  useIsometricEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     return onScroll != null
       ? cachedDataRef.current.instance?.subscribeToScroll(onScroll)
       : undefined;
   });
 
-  useIsometricEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const {
       instance,
       controlled: prevControlled,
@@ -366,7 +566,7 @@ function CodeViewInner<LAnnotation = undefined>(
   // Setup the ref handler
   useImperativeHandle(
     ref,
-    (): CodeViewHandle<LAnnotation> => ({
+    (): CodeViewHandle<LAnnotation, Caret> => ({
       addItems(items) {
         const { controlled, instance } = cachedDataRef.current;
         assertUncontrolledCodeViewAction(controlled, 'addItems');
@@ -387,6 +587,19 @@ function CodeViewInner<LAnnotation = undefined>(
         } else {
           return instance.getItem(id);
         }
+      },
+      removeItem(id) {
+        const { controlled, instance } = cachedDataRef.current;
+        assertUncontrolledCodeViewAction(controlled, 'removeItem');
+        if (instance == null) {
+          console.error(
+            'CodeView.removeItem: no valid instance to remove item from',
+            id
+          );
+          return false;
+        }
+
+        return instance.removeItem(id);
       },
       updateItem(item) {
         const { controlled, instance } = cachedDataRef.current;
@@ -414,6 +627,15 @@ function CodeViewInner<LAnnotation = undefined>(
         }
 
         return instance.updateItemId(oldId, newId);
+      },
+      captureScrollAnchor() {
+        return cachedDataRef.current.instance?.captureScrollAnchor();
+      },
+      scrollToAnchor(anchor, behavior) {
+        cachedDataRef.current.instance?.scrollToAnchor(anchor, behavior);
+      },
+      cancelScroll() {
+        cachedDataRef.current.instance?.cancelScroll();
       },
       scrollTo(target) {
         const { instance } = cachedDataRef.current;
@@ -458,6 +680,35 @@ function CodeViewInner<LAnnotation = undefined>(
           emitSelectedLinesChange(null);
         }
       },
+      openSearch(options) {
+        const { instance } = cachedDataRef.current;
+        if (instance == null) {
+          console.error(
+            'CodeView.openSearch: no valid instance to search with',
+            options
+          );
+        } else {
+          instance.openSearch(options);
+        }
+      },
+      closeSearch() {
+        cachedDataRef.current.instance?.closeSearch();
+      },
+      isSearchOpen() {
+        return cachedDataRef.current.instance?.isSearchOpen() === true;
+      },
+      navigateSearch(direction) {
+        cachedDataRef.current.instance?.navigateSearch(direction);
+      },
+      getEditor(id) {
+        const { instance } = cachedDataRef.current;
+        if (instance == null) {
+          console.error('CodeView.getEditor: no valid instance exists', id);
+          return undefined;
+        }
+
+        return instance.getEditor(id);
+      },
       getInstance() {
         return cachedDataRef.current.instance;
       },
@@ -468,14 +719,18 @@ function CodeViewInner<LAnnotation = undefined>(
   return (
     <>
       <div ref={nodeRef} className={className} style={style} />
-      {hasRenderers && (
-        <SlotPortals<LAnnotation>
+      {slotCoordinator != null && (
+        <SlotPortals<LAnnotation, Caret>
+          renderSearchPanel={renderSearchPanel}
           managedContentStore={slotContentStore}
           renderCustomHeader={renderCustomHeader}
           renderHeaderPrefix={renderHeaderPrefix}
+          renderHeaderFilenameSuffix={renderHeaderFilenameSuffix}
           renderHeaderMetadata={renderHeaderMetadata}
           renderAnnotation={renderAnnotation}
           renderGutterUtility={renderGutterUtility}
+          renderCodeViewHeader={renderCodeViewHeader}
+          renderCodeViewFooter={renderCodeViewFooter}
         />
       )}
     </>
@@ -536,10 +791,11 @@ function assertUncontrolledCodeViewAction(
   );
 }
 
-function createSlotContentStore<
+function createSlotContentStore<LAnnotation, Caret>(): ManagedContentStore<
   LAnnotation,
->(): ManagedContentStore<LAnnotation> {
-  let snapshot: CodeViewRenderedItem<LAnnotation>[] | undefined;
+  Caret
+> {
+  let snapshot: CodeViewSlotSnapshot<LAnnotation, Caret> | undefined;
   const listeners = new Set<() => void>();
 
   return {
@@ -547,7 +803,7 @@ function createSlotContentStore<
       return snapshot;
     },
     publish(nextSnapshot) {
-      if (areManagedSnapshotsEqual(snapshot, nextSnapshot)) {
+      if (snapshot === nextSnapshot) {
         return;
       }
 
@@ -565,158 +821,350 @@ function createSlotContentStore<
   };
 }
 
-interface CreateManagedCodeViewOptionsProps<LAnnotation> {
-  options: CodeViewOptions<LAnnotation> | undefined;
+interface CreateManagedCodeViewOptionsProps<LAnnotation, Caret> {
+  options: CodeViewReactOptions<LAnnotation, Caret> | undefined;
   hasCustomHeader: boolean;
   hasGutterRenderer: boolean;
+  hasCodeViewHeader: boolean;
+  hasCodeViewFooter: boolean;
   onSelectedLinesChange?(selection: CodeViewLineSelection | null): void;
   controlledSelection: boolean;
+  getEditStateKey: CodeViewOptions<LAnnotation, Caret>['getEditStateKey'];
+  createEditor: CodeViewOptions<LAnnotation, Caret>['createEditor'];
+  onItemEditChange: CodeViewOptions<LAnnotation, Caret>['onItemEditChange'];
+  onItemEditComplete: CodeViewOptions<LAnnotation, Caret>['onItemEditComplete'];
 }
 
-function createManagedCodeViewOptions<LAnnotation>({
+function createManagedCodeViewOptions<LAnnotation, Caret>({
   options,
   hasCustomHeader,
   hasGutterRenderer,
+  hasCodeViewHeader,
+  hasCodeViewFooter,
   onSelectedLinesChange,
   controlledSelection,
-}: CreateManagedCodeViewOptionsProps<LAnnotation>):
-  | CodeViewOptions<LAnnotation>
-  | undefined {
-  if (
-    !hasCustomHeader &&
-    !hasGutterRenderer &&
-    onSelectedLinesChange == null &&
-    !controlledSelection
-  ) {
-    return options;
+  getEditStateKey,
+  createEditor,
+  onItemEditChange,
+  onItemEditComplete,
+}: CreateManagedCodeViewOptionsProps<LAnnotation, Caret>): CodeViewOptions<
+  LAnnotation,
+  Caret
+> {
+  const managedOptions: CodeViewOptions<LAnnotation, Caret> = {
+    ...options,
+    controlledSelection,
+    onSelectedLinesChange,
+    createEditor,
+  };
+
+  if (getEditStateKey != null) {
+    managedOptions.getEditStateKey = getEditStateKey;
   }
-  options = { ...options, controlledSelection, onSelectedLinesChange };
+
+  // Prop-level editor callbacks win over their options-object counterparts,
+  // but an absent prop must not clobber a value provided via `options`.
+  if (onItemEditChange != null) {
+    managedOptions.onItemEditChange = onItemEditChange;
+  }
+  if (onItemEditComplete != null) {
+    managedOptions.onItemEditComplete = onItemEditComplete;
+  }
 
   // The imperative CodeView adapters use this callback's presence to
   // switch file and diff headers into custom-slot mode. React portals
   // provide the actual header content, so this placeholder
   // intentionally returns nothing.
   if (hasCustomHeader) {
-    options.renderCustomHeader = noopRender;
+    managedOptions.renderCustomHeader = noopRender;
   }
 
   // The imperative CodeView adapters use this callback's presence to
   // create the custom gutter utility slot. React portals provide the
   // actual content, so this placeholder intentionally returns nothing.
   if (hasGutterRenderer) {
-    options.renderGutterUtility = noopRender;
+    managedOptions.renderGutterUtility = noopRender;
   }
 
-  return options;
+  // The imperative CodeView adapters use these callbacks' presence to create the
+  // header/footer host elements. React portals the actual content into them (via
+  // the slot snapshot), so these placeholders intentionally return nothing.
+  if (hasCodeViewHeader) {
+    managedOptions.renderCodeViewHeader = noopRender;
+  }
+  if (hasCodeViewFooter) {
+    managedOptions.renderCodeViewFooter = noopRender;
+  }
+
+  return managedOptions;
 }
 
-interface RenderCodeViewItemChildrenProps<LAnnotation> {
-  renderedItem: CodeViewRenderedItem<LAnnotation>;
-  renderCustomHeader: CodeViewBaseProps<LAnnotation>['renderCustomHeader'];
-  renderHeaderPrefix: CodeViewBaseProps<LAnnotation>['renderHeaderPrefix'];
-  renderHeaderMetadata: CodeViewBaseProps<LAnnotation>['renderHeaderMetadata'];
-  renderAnnotation: CodeViewBaseProps<LAnnotation>['renderAnnotation'];
-  renderGutterUtility: CodeViewBaseProps<LAnnotation>['renderGutterUtility'];
+interface CodeViewItemRenderers<LAnnotation, Caret> {
+  renderCustomHeader: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderCustomHeader'];
+  renderHeaderPrefix: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderHeaderPrefix'];
+  renderHeaderFilenameSuffix: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderHeaderFilenameSuffix'];
+  renderHeaderMetadata: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderHeaderMetadata'];
+  renderAnnotation: CodeViewBaseProps<LAnnotation, Caret>['renderAnnotation'];
+  renderGutterUtility: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderGutterUtility'];
 }
 
-interface SlotPortalsProps<LAnnotation> {
-  managedContentStore: ManagedContentStore<LAnnotation>;
-  renderCustomHeader: CodeViewBaseProps<LAnnotation>['renderCustomHeader'];
-  renderHeaderPrefix: CodeViewBaseProps<LAnnotation>['renderHeaderPrefix'];
-  renderHeaderMetadata: CodeViewBaseProps<LAnnotation>['renderHeaderMetadata'];
-  renderAnnotation: CodeViewBaseProps<LAnnotation>['renderAnnotation'];
-  renderGutterUtility: CodeViewBaseProps<LAnnotation>['renderGutterUtility'];
+interface DiffItemSlotsProps<LAnnotation, Caret> extends CodeViewItemRenderers<
+  LAnnotation,
+  Caret
+> {
+  version: number;
+  item: CodeViewDiffItem<LAnnotation>;
+  fileDiff: FileDiffMetadata;
+  lineAnnotations: DiffLineAnnotation<LAnnotation>[];
+  getHoveredLine(): GetHoveredLineResult<'diff'> | undefined;
+  getAnnotationSlotName(annotation: DiffLineAnnotation<LAnnotation>): string;
 }
 
-const SlotPortals = memo(function SlotPortals<LAnnotation>({
+interface FileItemSlotsProps<LAnnotation, Caret> extends CodeViewItemRenderers<
+  LAnnotation,
+  Caret
+> {
+  version: number;
+  item: CodeViewFileItem<LAnnotation>;
+  file: FileContents;
+  lineAnnotations: LineAnnotation<LAnnotation>[];
+  getHoveredLine(): GetHoveredLineResult<'file'> | undefined;
+  getAnnotationSlotName(annotation: LineAnnotation<LAnnotation>): string;
+}
+
+interface SlotPortalsProps<LAnnotation, Caret> {
+  renderSearchPanel?: SearchPanelRenderer;
+  managedContentStore: ManagedContentStore<LAnnotation, Caret>;
+  renderCustomHeader: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderCustomHeader'];
+  renderHeaderPrefix: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderHeaderPrefix'];
+  renderHeaderFilenameSuffix: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderHeaderFilenameSuffix'];
+  renderHeaderMetadata: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderHeaderMetadata'];
+  renderAnnotation: CodeViewBaseProps<LAnnotation, Caret>['renderAnnotation'];
+  renderGutterUtility: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderGutterUtility'];
+  renderCodeViewHeader: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderCodeViewHeader'];
+  renderCodeViewFooter: CodeViewBaseProps<
+    LAnnotation,
+    Caret
+  >['renderCodeViewFooter'];
+}
+
+const SlotPortals = memo(function SlotPortals<LAnnotation, Caret>({
   managedContentStore,
+  renderSearchPanel,
   renderCustomHeader,
   renderHeaderPrefix,
+  renderHeaderFilenameSuffix,
   renderHeaderMetadata,
   renderAnnotation,
   renderGutterUtility,
-}: SlotPortalsProps<LAnnotation>) {
+  renderCodeViewHeader,
+  renderCodeViewFooter,
+}: SlotPortalsProps<LAnnotation, Caret>) {
+  'use no memo';
   const subscribe = useStableCallback((listener: () => void) =>
     managedContentStore.subscribe(listener)
   );
   const getSnapshot = useStableCallback(() =>
     managedContentStore.getSnapshot()
   );
-  const renderedItems = useSyncExternalStore<
-    CodeViewRenderedItem<LAnnotation>[] | undefined
+  const snapshot = useSyncExternalStore<
+    CodeViewSlotSnapshot<LAnnotation, Caret> | undefined
   >(subscribe, getSnapshot, getSnapshot);
-  return renderedItems?.map((renderedItem) => {
-    return createPortal(
-      renderCodeViewItemChildren({
-        renderedItem,
+  // NOTE(amadeus): And just like that, the react compiler do be failing us
+  // lol... we need to pre-render everything for items, headers and footers to
+  // not trigger needless renders while scrolling
+  const renderedItems = useMemo(
+    () => {
+      const renderers = {
         renderCustomHeader,
         renderHeaderPrefix,
+        renderHeaderFilenameSuffix,
         renderHeaderMetadata,
         renderAnnotation,
         renderGutterUtility,
-      }),
-      renderedItem.element,
-      renderedItem.id
-    );
-  });
+      };
+      return snapshot?.items?.map((renderedItem) =>
+        createPortal(
+          renderedItem.type === 'diff' ? (
+            <DiffItemSlots
+              version={renderedItem.version ?? 0}
+              item={renderedItem.item}
+              getHoveredLine={renderedItem.instance.getHoveredLine}
+              getAnnotationSlotName={
+                renderedItem.instance.getAnnotationSlotName
+              }
+              {...getCodeViewItemRenderData(renderedItem)}
+              {...renderers}
+            />
+          ) : (
+            <FileItemSlots
+              version={renderedItem.version ?? 0}
+              item={renderedItem.item}
+              getHoveredLine={renderedItem.instance.getHoveredLine}
+              getAnnotationSlotName={
+                renderedItem.instance.getAnnotationSlotName
+              }
+              {...getCodeViewItemRenderData(renderedItem)}
+              {...renderers}
+            />
+          ),
+          renderedItem.element,
+          renderedItem.id
+        )
+      );
+    },
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+    [
+      renderCustomHeader,
+      renderHeaderPrefix,
+      renderHeaderFilenameSuffix,
+      renderHeaderMetadata,
+      renderAnnotation,
+      renderGutterUtility,
+      snapshot?.items,
+    ]
+  );
+  const renderedHeader = useMemo(() => {
+    return renderCodeViewHeader != null && snapshot?.header != null
+      ? createPortal(renderCodeViewHeader(), snapshot.header)
+      : null;
+  }, [renderCodeViewHeader, snapshot?.header]);
+  const renderedFooter = useMemo(() => {
+    return renderCodeViewFooter != null && snapshot?.footer != null
+      ? createPortal(renderCodeViewFooter(), snapshot.footer)
+      : null;
+  }, [renderCodeViewFooter, snapshot?.footer]);
+  const renderedSearchPanel = useMemo(
+    () => renderSearchPanelPortal(snapshot?.searchPanel, renderSearchPanel),
+    [snapshot?.searchPanel, renderSearchPanel]
+  );
+  return (
+    <>
+      {renderedSearchPanel}
+      {renderedItems}
+      {renderedHeader}
+      {renderedFooter}
+    </>
+  );
 }) as SlotPortalsComponent;
 
-function renderCodeViewItemChildren<LAnnotation>({
-  renderedItem,
+// Each item's slot content is its own memoized component, so republishing the
+// slot snapshot only rerenders items whose displayed data changed. An item in
+// an edit session keeps the same data while the editor moves its rows.
+const DiffItemSlots = memo(function DiffItemSlots<LAnnotation, Caret>({
+  item,
+  fileDiff,
+  lineAnnotations,
+  getHoveredLine,
+  getAnnotationSlotName,
   renderCustomHeader,
   renderHeaderPrefix,
+  renderHeaderFilenameSuffix,
   renderHeaderMetadata,
   renderAnnotation,
   renderGutterUtility,
-}: RenderCodeViewItemChildrenProps<LAnnotation>): ReactNode {
-  if (renderedItem.type === 'diff') {
-    const { item, instance } = renderedItem;
-    return renderDiffChildren({
-      fileDiff: item.fileDiff,
-      renderCustomHeader:
-        renderCustomHeader != null ? () => renderCustomHeader(item) : undefined,
-      renderHeaderPrefix:
-        renderHeaderPrefix != null ? () => renderHeaderPrefix(item) : undefined,
-      renderHeaderMetadata:
-        renderHeaderMetadata != null
-          ? () => renderHeaderMetadata(item)
-          : undefined,
-      renderAnnotation:
-        renderAnnotation != null
-          ? (annotation) => renderAnnotation(annotation, item)
-          : undefined,
-      lineAnnotations: item.annotations,
-      renderGutterUtility:
-        renderGutterUtility != null
-          ? (getHoveredLine) => renderGutterUtility(getHoveredLine, item)
-          : undefined,
-      getHoveredLine: instance.getHoveredLine,
-    });
-  } else {
-    const { item, instance } = renderedItem;
-    return renderFileChildren({
-      file: item.file,
-      renderCustomHeader:
-        renderCustomHeader != null ? () => renderCustomHeader(item) : undefined,
-      renderHeaderPrefix:
-        renderHeaderPrefix != null ? () => renderHeaderPrefix(item) : undefined,
-      renderHeaderMetadata:
-        renderHeaderMetadata != null
-          ? () => renderHeaderMetadata(item)
-          : undefined,
-      renderAnnotation:
-        renderAnnotation != null
-          ? (annotation) => renderAnnotation(annotation, item)
-          : undefined,
-      lineAnnotations: item.annotations,
-      renderGutterUtility:
-        renderGutterUtility != null
-          ? (getHoveredLine) => renderGutterUtility(getHoveredLine, item)
-          : undefined,
-      getHoveredLine: instance.getHoveredLine,
-    });
-  }
-}
+}: DiffItemSlotsProps<LAnnotation, Caret>): ReactNode {
+  return renderDiffChildren({
+    fileDiff,
+    renderCustomHeader:
+      renderCustomHeader != null ? () => renderCustomHeader(item) : undefined,
+    renderHeaderPrefix:
+      renderHeaderPrefix != null ? () => renderHeaderPrefix(item) : undefined,
+    renderHeaderFilenameSuffix:
+      renderHeaderFilenameSuffix != null
+        ? () => renderHeaderFilenameSuffix(item)
+        : undefined,
+    renderHeaderMetadata:
+      renderHeaderMetadata != null
+        ? () => renderHeaderMetadata(item)
+        : undefined,
+    renderAnnotation:
+      renderAnnotation != null
+        ? (annotation, fileDiff) => renderAnnotation(annotation, fileDiff, item)
+        : undefined,
+    lineAnnotations,
+    renderGutterUtility:
+      renderGutterUtility != null
+        ? (getHoveredLine) => renderGutterUtility(getHoveredLine, item)
+        : undefined,
+    getHoveredLine,
+    getAnnotationSlotName,
+  });
+}) as DiffItemSlotsComponent;
+
+const FileItemSlots = memo(function FileItemSlots<LAnnotation, Caret>({
+  item,
+  file,
+  lineAnnotations,
+  getHoveredLine,
+  getAnnotationSlotName,
+  renderCustomHeader,
+  renderHeaderPrefix,
+  renderHeaderFilenameSuffix,
+  renderHeaderMetadata,
+  renderAnnotation,
+  renderGutterUtility,
+}: FileItemSlotsProps<LAnnotation, Caret>): ReactNode {
+  return renderFileChildren({
+    file,
+    renderCustomHeader:
+      renderCustomHeader != null ? () => renderCustomHeader(item) : undefined,
+    renderHeaderPrefix:
+      renderHeaderPrefix != null ? () => renderHeaderPrefix(item) : undefined,
+    renderHeaderFilenameSuffix:
+      renderHeaderFilenameSuffix != null
+        ? () => renderHeaderFilenameSuffix(item)
+        : undefined,
+    renderHeaderMetadata:
+      renderHeaderMetadata != null
+        ? () => renderHeaderMetadata(item)
+        : undefined,
+    renderAnnotation:
+      renderAnnotation != null
+        ? (annotation, file) => renderAnnotation(annotation, file, item)
+        : undefined,
+    lineAnnotations,
+    renderGutterUtility:
+      renderGutterUtility != null
+        ? (getHoveredLine) => renderGutterUtility(getHoveredLine, item)
+        : undefined,
+    getHoveredLine,
+    getAnnotationSlotName,
+  });
+}) as FileItemSlotsComponent;
 
 function noopRender() {
   return undefined;

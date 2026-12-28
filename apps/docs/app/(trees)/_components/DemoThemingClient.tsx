@@ -15,7 +15,7 @@ import {
   useFileTree,
 } from '@pierre/trees/react';
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { sampleFileList } from '../_lib/demo-data';
 import { TREE_NEW_VIEWPORT_HEIGHTS } from '../_lib/dimensions';
@@ -27,6 +27,7 @@ import { getDefaultFileTreePanelClass } from './tree-examples/demo-data';
 import { TreeExampleSection } from './tree-examples/TreeExampleSection';
 import { FeatureHeader } from '@/components/FeatureHeader';
 import { PierreThemeFootnote } from '@/components/footnotes/PierreThemeFootnote';
+import { docsThemeCatalog } from '@/components/themeCatalog';
 import { Button } from '@/components/ui/button';
 import { ButtonGroup, ButtonGroupItem } from '@/components/ui/button-group';
 import {
@@ -36,83 +37,19 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { PRODUCTS } from '@/lib/product-config';
+import { useMediaQuery } from '@/lib/useMediaQuery';
 
-const LIGHT_THEMES = [
-  'pierre-light',
-  'pierre-light-soft',
-  'catppuccin-latte',
-  'everforest-light',
-  'github-light',
-  'github-light-default',
-  'github-light-high-contrast',
-  'gruvbox-light-hard',
-  'gruvbox-light-medium',
-  'gruvbox-light-soft',
-  'kanagawa-lotus',
-  'light-plus',
-  'material-theme-lighter',
-  'min-light',
-  'one-light',
-  'rose-pine-dawn',
-  'slack-ochin',
-  'snazzy-light',
-  'solarized-light',
-  'vitesse-light',
-] as const;
-
-const DARK_THEMES = [
-  'pierre-dark',
-  'pierre-dark-soft',
-  'andromeeda',
-  'aurora-x',
-  'ayu-dark',
-  'catppuccin-frappe',
-  'catppuccin-macchiato',
-  'catppuccin-mocha',
-  'dark-plus',
-  'dracula',
-  'dracula-soft',
-  'everforest-dark',
-  'github-dark',
-  'github-dark-default',
-  'github-dark-dimmed',
-  'github-dark-high-contrast',
-  'gruvbox-dark-hard',
-  'gruvbox-dark-medium',
-  'gruvbox-dark-soft',
-  'houston',
-  'kanagawa-dragon',
-  'kanagawa-wave',
-  'laserwave',
-  'material-theme',
-  'material-theme-darker',
-  'material-theme-ocean',
-  'material-theme-palenight',
-  'min-dark',
-  'monokai',
-  'night-owl',
-  'nord',
-  'one-dark-pro',
-  'plastic',
-  'poimandres',
-  'red',
-  'rose-pine',
-  'rose-pine-moon',
-  'slack-dark',
-  'solarized-dark',
-  'synthwave-84',
-  'tokyo-night',
-  'vesper',
-  'vitesse-black',
-  'vitesse-dark',
-] as const;
-
-type LightTheme = (typeof LIGHT_THEMES)[number];
-type DarkTheme = (typeof DARK_THEMES)[number];
+type LightThemeName = string;
+type DarkThemeName = string;
 
 interface DemoThemingClientProps {
   initialThemeStyles: TreeThemeStyles;
   preloadedData: FileTreePreloadedData;
+}
+
+interface ThemeLoadError {
+  message: string;
+  themeName: string;
 }
 
 export function DemoThemingClient({
@@ -129,26 +66,19 @@ export function DemoThemingClient({
     initialVisibleRowCount: TREE_NEW_VIEWPORT_HEIGHTS.theming / 30,
   });
   const [selectedLightTheme, setSelectedLightTheme] =
-    useState<LightTheme>('pierre-light');
+    useState<LightThemeName>('pierre-light');
   const [selectedDarkTheme, setSelectedDarkTheme] =
-    useState<DarkTheme>('pierre-dark');
+    useState<DarkThemeName>('pierre-dark');
   const [colorMode, setColorMode] = useState<'system' | 'light' | 'dark'>(
     'system'
   );
   const [themeStyles, setThemeStyles] = useState<TreeThemeStyles | null>(
     initialThemeStyles
   );
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [prefersDark, setPrefersDark] = useState(false);
-
-  useEffect(() => {
-    const mediaQueryList = window.matchMedia('(prefers-color-scheme: dark)');
-    setPrefersDark(mediaQueryList.matches);
-    const listener = () => setPrefersDark(mediaQueryList.matches);
-    mediaQueryList.addEventListener('change', listener);
-    return () => mediaQueryList.removeEventListener('change', listener);
-  }, []);
+  const [themeLoadError, setThemeLoadError] = useState<ThemeLoadError | null>(
+    null
+  );
+  const prefersDark = useMediaQuery('(prefers-color-scheme: dark)', false);
 
   const effectiveTheme =
     colorMode === 'dark'
@@ -159,26 +89,38 @@ export function DemoThemingClient({
           ? selectedDarkTheme
           : selectedLightTheme;
 
-  const loadTheme = useCallback(async (themeName: string) => {
-    setError(null);
-    setLoading(true);
-    try {
-      const theme = await resolveTheme(
-        themeName as Parameters<typeof resolveTheme>[0]
-      );
-      setThemeStyles(themeToTreeStyles(theme));
-    } catch (themeError) {
-      setError(
-        themeError instanceof Error ? themeError.message : String(themeError)
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
+  // Resolve the selected theme's styles. Uncached themes load through a dynamic
+  // import, so a selection made while an earlier load is still in flight must
+  // win: the cleanup marks that earlier load cancelled and both of its outcomes
+  // are dropped instead of overwriting the newer selection's styles or error.
   useEffect(() => {
-    void loadTheme(effectiveTheme);
-  }, [effectiveTheme, loadTheme]);
+    let cancelled = false;
+    void resolveTheme(effectiveTheme).then(
+      (theme) => {
+        if (cancelled) return;
+        setThemeStyles(themeToTreeStyles(theme));
+        setThemeLoadError(null);
+      },
+      (themeError: unknown) => {
+        if (cancelled) return;
+        setThemeLoadError({
+          message:
+            themeError instanceof Error
+              ? themeError.message
+              : String(themeError),
+          themeName: effectiveTheme,
+        });
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveTheme]);
+
+  const error =
+    themeLoadError?.themeName === effectiveTheme
+      ? themeLoadError.message
+      : null;
 
   return (
     <TreeExampleSection>
@@ -187,13 +129,13 @@ export function DemoThemingClient({
         title="Use Shiki themes"
         description={
           <>
-            The same Shiki themes used by{' '}
+            The same Shiki themes from{' '}
             <Link href="../" className="inline-link">
               <code>@pierre/diffs</code>
             </Link>{' '}
-            can style the <code>FileTree</code>. Sidebar and Git decoration
-            colors come from your choice of themes. Pick a theme and switch
-            light/dark to see the tree update live. See the{' '}
+            can style the <code>FileTree</code>. The theme you choose sets the
+            sidebar and Git decoration colors. Pick a theme. Switch between
+            light and dark. The tree updates live. See the{' '}
             <Link
               href={`${PRODUCTS.trees.docsPath}#styling-and-theming`}
               className="inline-link"
@@ -215,21 +157,23 @@ export function DemoThemingClient({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" scrollSelectedIntoView>
-              {LIGHT_THEMES.map((theme) => (
-                <DropdownMenuItem
-                  key={theme}
-                  onClick={() => {
-                    setSelectedLightTheme(theme);
-                    setColorMode('light');
-                  }}
-                  selected={selectedLightTheme === theme}
-                >
-                  {theme}
-                  {selectedLightTheme === theme ? (
-                    <IconCheck className="ml-auto" />
-                  ) : null}
-                </DropdownMenuItem>
-              ))}
+              {docsThemeCatalog
+                .getThemeNames({ colorScheme: 'light' })
+                .map((theme) => (
+                  <DropdownMenuItem
+                    key={theme}
+                    onClick={() => {
+                      setSelectedLightTheme(theme);
+                      setColorMode('light');
+                    }}
+                    selected={selectedLightTheme === theme}
+                  >
+                    {theme}
+                    {selectedLightTheme === theme ? (
+                      <IconCheck className="ml-auto" />
+                    ) : null}
+                  </DropdownMenuItem>
+                ))}
             </DropdownMenuContent>
           </DropdownMenu>
 
@@ -246,23 +190,25 @@ export function DemoThemingClient({
               className="max-h-[550px] overflow-auto"
               scrollSelectedIntoView
             >
-              {DARK_THEMES.map((theme) => (
-                <DropdownMenuItem
-                  key={theme}
-                  onClick={() => {
-                    setSelectedDarkTheme(theme);
-                    setColorMode('dark');
-                  }}
-                  selected={selectedDarkTheme === theme}
-                >
-                  {theme}
-                  {selectedDarkTheme === theme ? (
-                    <IconCheck className="ml-auto" />
-                  ) : (
-                    <div className="ml-2 h-4 w-4" />
-                  )}
-                </DropdownMenuItem>
-              ))}
+              {docsThemeCatalog
+                .getThemeNames({ colorScheme: 'dark' })
+                .map((theme) => (
+                  <DropdownMenuItem
+                    key={theme}
+                    onClick={() => {
+                      setSelectedDarkTheme(theme);
+                      setColorMode('dark');
+                    }}
+                    selected={selectedDarkTheme === theme}
+                  >
+                    {theme}
+                    {selectedDarkTheme === theme ? (
+                      <IconCheck className="ml-auto" />
+                    ) : (
+                      <div className="ml-2 h-4 w-4" />
+                    )}
+                  </DropdownMenuItem>
+                ))}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -290,9 +236,6 @@ export function DemoThemingClient({
       </div>
 
       <div>
-        {loading && themeStyles == null ? (
-          <p className="text-muted-foreground py-4 text-sm">Loading theme…</p>
-        ) : null}
         {error != null ? (
           <p className="text-destructive py-4 text-sm">{error}</p>
         ) : null}

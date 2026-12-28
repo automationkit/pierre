@@ -16,6 +16,50 @@ import {
 } from './helpers/storeHarness';
 
 describe('path-store ingest and basics', () => {
+  test('a file has no children even when the next name exists elsewhere', () => {
+    const store = new PathStore({
+      preparedInput: PathStore.preparePresortedInput(['other', 'plain']),
+    });
+    expect(store.getPathInfo('plain/other')).toBeNull();
+    expect(store.getVisibleIndex('plain/other')).toBeNull();
+    expect(() => store.move('other', 'plain/other')).toThrow(
+      'Destination parent does not exist: "plain/other"'
+    );
+    expect(store.list()).toEqual(['other', 'plain']);
+  });
+
+  test('both prepared formats cross a plain-object boundary without symbol keys', () => {
+    const paths = ['a/file.ts', 'b.txt'];
+    for (const input of [
+      PathStore.prepareInput(paths),
+      PathStore.preparePresortedInput(paths),
+    ]) {
+      expect(Object.getOwnPropertySymbols(input)).toEqual([]);
+      const preparedInput = JSON.parse(JSON.stringify(input));
+      expect(new PathStore({ preparedInput }).list()).toEqual(paths);
+    }
+  });
+
+  test('copies cannot bypass prepared input validation', () => {
+    const input = PathStore.prepareInput(['file']);
+    const invalid = {
+      ...input,
+      pathStorePreparedInputKind: 'prepared',
+      preparedPaths: [null],
+    };
+    expect(() => new PathStore({ preparedInput: invalid })).toThrow(
+      'preparedInput must come from'
+    );
+    const invalidPresorted = {
+      ...PathStore.preparePresortedInput(['file']),
+      pathStorePreparedInputKind: 'presorted',
+      presortedPaths: [null],
+    };
+    expect(() => new PathStore({ preparedInput: invalidPresorted })).toThrow(
+      'preparedInput must come from'
+    );
+  });
+
   test('sorts directories before files and uses natural segment order', () => {
     expect(
       PathStore.preparePaths([
@@ -124,6 +168,69 @@ describe('path-store ingest and basics', () => {
 
     expect(preparedStore.list()).toEqual(rawStore.list());
     expect(preparedStore.getVisibleCount()).toBe(rawStore.getVisibleCount());
+    expect(getVisibleRowsSansIds(preparedStore)).toEqual(
+      getVisibleRowsSansIds(rawStore)
+    );
+  });
+
+  test('does not create a phantom self-nested directory for a presorted directory followed by a descendant (#755)', () => {
+    // A directory row (trailing slash) immediately followed by one of its
+    // descendants used to make the presorted builder re-create the leaf
+    // directory as a child of itself, e.g. `/home/user/photos/photos/`.
+    const presortedPaths = ['/home/user/photos/', '/home/user/photos/raw/'];
+
+    const preparedStore = new PathStore({
+      initialExpansion: 'open',
+      preparedInput: PathStore.preparePresortedInput(presortedPaths),
+    });
+
+    expect(getVisiblePaths(preparedStore)).toEqual(['/home/user/photos/raw/']);
+
+    // The presorted build must match the unaffected non-presorted build.
+    const rawStore = new PathStore({
+      initialExpansion: 'open',
+      paths: presortedPaths,
+    });
+    expect(getVisibleRowsSansIds(preparedStore)).toEqual(
+      getVisibleRowsSansIds(rawStore)
+    );
+  });
+
+  test('does not compound phantom directories across a presorted directory chain (#755)', () => {
+    // Deeper inputs used to compound the off-by-one into `/a/b/b/`,
+    // `/a/b/b/c/c/`, and so on.
+    const presortedPaths = ['/a/b/', '/a/b/c/', '/a/b/c/d/'];
+
+    const preparedStore = new PathStore({
+      initialExpansion: 'open',
+      preparedInput: PathStore.preparePresortedInput(presortedPaths),
+    });
+    const rawStore = new PathStore({
+      initialExpansion: 'open',
+      paths: presortedPaths,
+    });
+
+    expect(getVisiblePaths(preparedStore)).toEqual(['/a/b/c/d/']);
+    expect(getVisibleRowsSansIds(preparedStore)).toEqual(
+      getVisibleRowsSansIds(rawStore)
+    );
+  });
+
+  test('preserves sibling directories in a presorted build following a directory row (#755)', () => {
+    // The fix advances the segment cursor past the leaf directory; sibling
+    // directories that do not share the cached prefix must still resolve
+    // against the correct parent.
+    const presortedPaths = sortCanonicalPaths(['/a/b/', '/a/c/', '/a/c/d/']);
+
+    const preparedStore = new PathStore({
+      initialExpansion: 'open',
+      preparedInput: PathStore.preparePresortedInput(presortedPaths),
+    });
+    const rawStore = new PathStore({
+      initialExpansion: 'open',
+      paths: presortedPaths,
+    });
+
     expect(getVisibleRowsSansIds(preparedStore)).toEqual(
       getVisibleRowsSansIds(rawStore)
     );
@@ -474,6 +581,97 @@ describe('path-store ingest and basics', () => {
       'tmp/components/Button.tsx',
       'README.md',
     ]);
+  });
+
+  test('only opens ancestors of saved paths that resolve to directories', () => {
+    const store = new PathStore({
+      flattenEmptyDirectories: false,
+      preparedInput: PathStore.preparePresortedInput([
+        'docs/guide.md',
+        'src/live/main.ts',
+        'src/old/other.ts',
+      ]),
+      initialExpandedPaths: ['docs/guide.md', 'src/live/', 'src/old/gone/'],
+    });
+    expect(store.isExpanded('docs/')).toBe(false);
+    expect(store.isExpanded('src/old/')).toBe(false);
+    expect(getVisiblePaths(store, 0, 9)).toEqual([
+      'docs/',
+      'src/',
+      'src/live/',
+      'src/live/main.ts',
+      'src/old/',
+    ]);
+  });
+
+  test('restores saved directories with leading or repeated slashes', () => {
+    const store = new PathStore({
+      flattenEmptyDirectories: false,
+      preparedInput: PathStore.preparePresortedInput([
+        '/abs/file',
+        '/other/file',
+        'a//file',
+        'a/other',
+      ]),
+      initialExpandedPaths: ['', '/', '/abs/', 'a/', 'a//'],
+    });
+    expect(getVisiblePaths(store, 0, 9)).toEqual([
+      '/',
+      '/abs/',
+      '/abs/file',
+      '/other/',
+      'a/',
+      'a//',
+      'a//file',
+      'a/other',
+    ]);
+  });
+
+  test('restores a saved directory even when a sibling file has its name', () => {
+    const store = new PathStore({
+      preparedInput: PathStore.preparePresortedInput([
+        'other/file',
+        'same/file',
+        'same',
+      ]),
+      initialExpandedPaths: ['same/'],
+    });
+    expect(getVisiblePaths(store, 0, 9)).toEqual([
+      'other/',
+      'same/',
+      'same/file',
+      'same',
+    ]);
+    expect(store.getPathInfo('same')?.kind).toBe('file');
+  });
+
+  test('restores nested expansion when a custom sort reverses sibling order', () => {
+    const store = new PathStore({
+      paths: ['z/one', 'a/z/two', 'a/b/three'],
+      sort: (left, right) => right.path.localeCompare(left.path),
+      flattenEmptyDirectories: false,
+      initialExpandedPaths: ['z', 'a/missing', 'a/b/'],
+    });
+
+    expect(getVisiblePaths(store, 0, 9)).toEqual([
+      'z/',
+      'z/one',
+      'a/',
+      'a/z/',
+      'a/b/',
+      'a/b/three',
+    ]);
+  });
+
+  test('distinguishes a saved slash directory from an empty expansion hint', () => {
+    const preparedInput = PathStore.preparePresortedInput(['/file']);
+    for (const path of ['', '/']) {
+      const store = new PathStore({
+        preparedInput,
+        initialExpandedPaths: [path],
+      });
+      expect(store.isExpanded('/')).toBe(path === '/');
+    }
   });
 
   test('ignores unresolved initialExpandedPaths entries without poisoning later valid prefixes', () => {

@@ -45,12 +45,17 @@ export function DemoVirtualizationClient({
         title="Always virtualized"
         description={
           <>
-            Trees with tens of thousands of items render instantly with built-in
-            and automatic virtualization. Only visible rows are mounted. The
-            tree below contains{' '}
+            Trees mounts the visible rows and a small buffer as you scroll. For
+            remote projects, you can{' '}
+            <a
+              className="underline"
+              href="/docs#handle-large-trees-efficiently"
+            >
+              stream paths or load folders as they open
+            </a>
+            . This demo starts with{' '}
             <strong>{FILE_COUNT_FORMATTER.format(paths.length)} files</strong>{' '}
-            with every folder expanded. Shown with <code>stickyFolders</code>{' '}
-            enabled.
+            with every folder expanded and enables <code>stickyFolders</code>.
           </>
         }
       />

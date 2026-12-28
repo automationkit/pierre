@@ -4,10 +4,13 @@ import {
   type ContextMenuItem,
   type ContextMenuOpenContext,
   FileTree,
+  type FileTreeOptions,
 } from '@pierre/trees';
 import type { FileTreePathOptions } from '@trees/_lib/fileTreePathOptions';
+import { useWindowScrollLock } from '@trees/_lib/useWindowScrollLock';
 import {
   type ChangeEvent,
+  type RefObject,
   useCallback,
   useEffect,
   useMemo,
@@ -17,7 +20,6 @@ import {
 import { createRoot, type Root as ReactDomRoot } from 'react-dom/client';
 
 import { ExampleCard } from '../_components/ExampleCard';
-import { createPresortedPreparedInput } from '../_lib/createPresortedPreparedInput';
 import {
   getContextMenuSideOffset,
   getFloatingContextMenuTriggerStyle,
@@ -31,6 +33,7 @@ import {
   TREES_DEV_GIT_STATUS_PRESETS,
   type TreesDevGitStatusPresetId,
 } from '../_lib/itemCustomizationDemoData';
+import { useDemoInput } from '../_lib/useDemoInput';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -43,7 +46,6 @@ import {
 interface ItemCustomizationDemoClientProps {
   containerHtml: string;
   fileCountLabel: string;
-  pathsArePresorted: boolean;
   sharedOptions: Omit<
     FileTreePathOptions,
     | 'composition'
@@ -67,6 +69,9 @@ function ItemCustomizationContextMenu({
   >;
   onAction: (label: string) => void;
 }) {
+  // Keep the portaled menu anchored: the tree already blocks its own pane's
+  // scroll, and this blocks the window-level scroll the page owns.
+  useWindowScrollLock();
   const itemType = item.kind === 'directory' ? 'Folder' : 'File';
 
   return (
@@ -217,7 +222,7 @@ function HydratedItemCustomizationTree({
   containerHtml,
   contextMenuRootRef,
   contextMenuSlotRef,
-  desiredSelectedPaths,
+  desiredSelectedPathsRef,
   gitStatus,
   hasHydratedTreeRef,
   isRestoringSelectionRef,
@@ -226,11 +231,11 @@ function HydratedItemCustomizationTree({
   containerHtml: string;
   contextMenuRootRef: { current: ReactDomRoot | null };
   contextMenuSlotRef: { current: HTMLDivElement | null };
-  desiredSelectedPaths: readonly string[];
+  desiredSelectedPathsRef: RefObject<readonly string[]>;
   gitStatus: FileTreePathOptions['gitStatus'];
   hasHydratedTreeRef: { current: boolean };
   isRestoringSelectionRef: { current: boolean };
-  options: FileTreePathOptions;
+  options: FileTreeOptions;
 }) {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
@@ -240,6 +245,9 @@ function HydratedItemCustomizationTree({
       return;
     }
 
+    // Restore the selection when options recreate the tree. Selecting a row
+    // in the current tree should leave its expanded folders alone.
+    const desiredSelectedPaths = desiredSelectedPathsRef.current;
     const contextMenuSlotElement =
       contextMenuSlotRef.current ?? document.createElement('div');
     contextMenuSlotRef.current = contextMenuSlotElement;
@@ -259,9 +267,6 @@ function HydratedItemCustomizationTree({
     }
     hasHydratedTreeRef.current = true;
 
-    // Selection changes should update rows in place. We only snapshot the
-    // current selection when mounting a replacement tree for a structural
-    // control change such as a different decoration preset.
     isRestoringSelectionRef.current = desiredSelectedPaths.length > 0;
     const restoreSelectionFrame = requestAnimationFrame(() => {
       restoreSelectedPaths(fileTree, desiredSelectedPaths);
@@ -283,7 +288,7 @@ function HydratedItemCustomizationTree({
     containerHtml,
     contextMenuRootRef,
     contextMenuSlotRef,
-    desiredSelectedPaths,
+    desiredSelectedPathsRef,
     gitStatus,
     hasHydratedTreeRef,
     isRestoringSelectionRef,
@@ -304,7 +309,6 @@ function HydratedItemCustomizationTree({
 export function ItemCustomizationDemoClient({
   containerHtml,
   fileCountLabel,
-  pathsArePresorted,
   sharedOptions,
 }: ItemCustomizationDemoClientProps) {
   const desiredSelectedPathsRef = useRef<readonly string[]>([]);
@@ -336,13 +340,7 @@ export function ItemCustomizationDemoClient({
   const [lastMenuInteraction, setLastMenuInteraction] = useState(
     'Open the context menu to inspect a row.'
   );
-  const preparedInput = useMemo(
-    () =>
-      pathsArePresorted
-        ? createPresortedPreparedInput(sharedOptions.paths)
-        : undefined,
-    [pathsArePresorted, sharedOptions.paths]
-  );
+  const input = useDemoInput(sharedOptions.paths);
 
   const activeGitStatusPreset = useMemo(
     () => getTreesDevGitStatusPreset(gitStatusPresetId),
@@ -381,7 +379,7 @@ export function ItemCustomizationDemoClient({
     setLastMenuInteraction(label);
   }, []);
 
-  const structuralOptions = useMemo<FileTreePathOptions>(() => {
+  const structuralOptions = useMemo<FileTreeOptions>(() => {
     return {
       ...sharedOptions,
       composition: {
@@ -421,7 +419,7 @@ export function ItemCustomizationDemoClient({
       },
       id: 'trees-dev-item-customization',
       onSelectionChange: handleSelectionChange,
-      preparedInput,
+      ...input,
       renderRowDecoration: activeDecorationRenderer,
     };
   }, [
@@ -430,7 +428,7 @@ export function ItemCustomizationDemoClient({
     contextMenuEnabled,
     handleMenuAction,
     handleSelectionChange,
-    preparedInput,
+    input,
     sharedOptions,
     triggerMode,
   ]);
@@ -645,7 +643,7 @@ export function ItemCustomizationDemoClient({
             containerHtml={containerHtml}
             contextMenuRootRef={contextMenuRootRef}
             contextMenuSlotRef={contextMenuSlotRef}
-            desiredSelectedPaths={desiredSelectedPathsRef.current}
+            desiredSelectedPathsRef={desiredSelectedPathsRef}
             gitStatus={gitStatus}
             hasHydratedTreeRef={hasHydratedTreeRef}
             isRestoringSelectionRef={isRestoringSelectionRef}

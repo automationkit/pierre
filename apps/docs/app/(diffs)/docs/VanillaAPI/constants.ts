@@ -8,22 +8,47 @@ const options = {
   unsafeCSS: CustomScrollbarCSS,
 } as const;
 
-export const VANILLA_API_POST_RENDER_LIFECYCLE: PreloadFileOptions<undefined> =
-  {
-    file: {
-      name: 'post_render_lifecycle.ts',
-      contents: `import { FileDiff } from '@pierre/diffs';
+export const VANILLA_API_POST_RENDER_LIFECYCLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'post_render_lifecycle.ts',
+    contents: `import { FileDiff } from '@pierre/diffs';
 
 const cleanupByNode = new WeakMap<HTMLElement, () => void>();
 
 const instance = new FileDiff({
   onPostRender(node, _instance, phase) {
     if (phase === 'mount') {
-      const observer = new ResizeObserver(() => {
-        console.log(node.getBoundingClientRect().height);
+      const selectionRoot = node.shadowRoot ?? node;
+
+      const handleSelectStart = () => {
+        console.log('selection started in diff');
+      };
+
+      const handleSelectionChange = () => {
+        const selection = document.getSelection();
+        if (selection == null || selection.isCollapsed) {
+          return;
+        }
+
+        if (
+          !containsSelectionNode(selectionRoot, selection.anchorNode) &&
+          !containsSelectionNode(selectionRoot, selection.focusNode)
+        ) {
+          return;
+        }
+
+        console.log('selected text', selection.toString());
+      };
+
+      selectionRoot.addEventListener('selectstart', handleSelectStart);
+      document.addEventListener('selectionchange', handleSelectionChange);
+      cleanupByNode.set(node, () => {
+        selectionRoot.removeEventListener('selectstart', handleSelectStart);
+        document.removeEventListener('selectionchange', handleSelectionChange);
       });
-      observer.observe(node);
-      cleanupByNode.set(node, () => observer.disconnect());
       return;
     }
 
@@ -32,16 +57,23 @@ const instance = new FileDiff({
       cleanupByNode.delete(node);
     }
   },
-});`,
-    },
-    options,
-  };
+});
+
+function containsSelectionNode(root: Node, node: Node | null) {
+  return node != null && root.contains(node);
+}`,
+  },
+  options,
+};
 
 // =============================================================================
 // COMPONENT EXAMPLES (short, focused on usage)
 // =============================================================================
 
-export const VANILLA_API_FILE_DIFF_EXAMPLE: PreloadFileOptions<undefined> = {
+export const VANILLA_API_FILE_DIFF_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'file_diff_example.ts',
     contents: `import { FileDiff, type FileContents } from '@pierre/diffs';
@@ -65,6 +97,8 @@ const newFile: FileContents = {
 
 // Render the diff into a container
 instance.render({
+  // Pass FileContents for existing sides. For added or deleted files,
+  // pass null for the side that does not exist.
   oldFile,
   newFile,
   containerWrapper: document.getElementById('diff-container'),
@@ -80,7 +114,45 @@ instance.cleanUp();`,
   options,
 };
 
-export const VANILLA_API_FILE_EXAMPLE: PreloadFileOptions<undefined> = {
+export const VANILLA_API_LOAD_DIFF_FILES: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'load_diff_files.ts',
+    contents: `import {
+  FileDiff,
+  type FileDiffLoadedFiles,
+  parsePatchFiles,
+} from '@pierre/diffs';
+
+const [patch] = parsePatchFiles(patchText, { cacheKeyPrefix: 'pull-42' });
+const fileDiff = patch.files[0];
+
+const instance = new FileDiff({
+  async loadDiffFiles(fileDiff): Promise<FileDiffLoadedFiles> {
+    const response = await fetch(
+      '/api/files?path=' + encodeURIComponent(fileDiff.name)
+    );
+    // Return { oldFile, newFile }, or { oldFile: null, newFile }
+    // for pure renames.
+    // Include cacheKey values that change with revision or content.
+    return response.json();
+  },
+});
+
+instance.render({
+  fileDiff,
+  containerWrapper: document.getElementById('diff-container'),
+});`,
+  },
+  options,
+};
+
+export const VANILLA_API_FILE_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'file_example.ts',
     contents: `import { File, type FileContents } from '@pierre/diffs';
@@ -117,11 +189,13 @@ instance.cleanUp();`,
   options,
 };
 
-export const VANILLA_API_UNRESOLVED_FILE_EXAMPLE: PreloadFileOptions<undefined> =
-  {
-    file: {
-      name: 'unresolved_file_example.ts',
-      contents: `import {
+export const VANILLA_API_UNRESOLVED_FILE_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'unresolved_file_example.ts',
+    contents: `import {
   UnresolvedFile,
   resolveMergeConflict,
   type FileContents,
@@ -159,11 +233,14 @@ const instance = new UnresolvedFile({
 });
 
 instance.render({ file, containerWrapper: container });`,
-    },
-    options,
-  };
+  },
+  options,
+};
 
-export const VANILLA_API_CODE_VIEW_EXAMPLE: PreloadFileOptions<undefined> = {
+export const VANILLA_API_CODE_VIEW_EXAMPLE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'code_view_example.ts',
     contents: `import {
@@ -232,7 +309,7 @@ viewer.addItems([
     type: 'file',
     file: {
       name: 'CHANGELOG.md',
-      contents: '# Changelog\n\n- Added personalized greetings.',
+      contents: '# Changelog\\n\\n- Added personalized greetings.',
     },
   },
 ]);
@@ -248,13 +325,40 @@ window.addEventListener('beforeunload', () => {
 // FILEDIFF PROPS
 // =============================================================================
 
-export const VANILLA_API_FILE_DIFF_PROPS: PreloadFileOptions<undefined> = {
+export const VANILLA_API_FILE_DIFF_PROPS: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'file_diff_props.ts',
-    contents: `import { FileDiff, type DiffTokenEventBaseProps } from '@pierre/diffs';
+    contents: `import {
+  FileDiff,
+  type DiffLineAnnotation,
+  type DiffTokenEventBaseProps,
+  type FileDiffContentsLoader,
+} from '@pierre/diffs';
+
+interface ThreadMetadata {
+  threadId: string;
+}
+
+// Keep this array in application-owned storage when annotations can change.
+let lineAnnotations: DiffLineAnnotation<ThreadMetadata>[] = [
+  {
+    side: 'additions',
+    lineNumber: 0,
+    metadata: { threadId: 'file-summary' },
+  },
+  {
+    side: 'additions',
+    // One-based line number on the selected file side.
+    lineNumber: 5,
+    metadata: { threadId: 'abc' },
+  },
+];
 
 // All available options for the FileDiff class
-const instance = new FileDiff({
+const instance = new FileDiff<ThreadMetadata>({
 
   // ─────────────────────────────────────────────────────────────
   // THEMING
@@ -271,9 +375,10 @@ const instance = new FileDiff({
   // 'dark' or 'light' - forces specific theme
   themeType: 'system',
 
-  // Choose the Shiki engine:
+  // Choose the highlighter backend:
   // 'shiki-js' (default) - JavaScript regex engine
   // 'shiki-wasm' - WASM Oniguruma engine
+  // 'highlights' - bundled WASM lexers
   preferredHighlighter: 'shiki-js',
 
   // ─────────────────────────────────────────────────────────────
@@ -321,6 +426,11 @@ const instance = new FileDiff({
   // Lines revealed per click when expanding collapsed regions
   expansionLineCount: 100,
 
+  // Load full contents for partial changed/renamed diffs parsed from patches.
+  // Return both sides for changed diffs and oldFile: null for pure renames.
+  // Added/deleted diffs do not need to be hydrated.
+  loadDiffFiles: undefined as FileDiffContentsLoader | undefined,
+
   // Auto-expand collapsed context regions at or below this size
   // (default: 1)
   collapsedContextThreshold: 1,
@@ -331,6 +441,7 @@ const instance = new FileDiff({
 
   // Highlight changed portions within modified lines:
   // 'word-alt' (default) - word boundaries, minimizes single-char gaps
+  // 'word-line' - one highlight from the first changed word to the last
   // 'word' - word boundaries
   // 'char' - character-level granularity
   // 'none' - disable inline highlighting
@@ -338,6 +449,28 @@ const instance = new FileDiff({
 
   // Skip inline diff for lines exceeding this length
   maxLineDiffLength: 1000,
+
+  // ─────────────────────────────────────────────────────────────
+  // DIFF PARSING
+  // ─────────────────────────────────────────────────────────────
+
+  // Options for diffs computed from oldFile/newFile and for edited diffs.
+  // Hunks in supplied patches stay unchanged until an edit recomputes them.
+  parseDiffOptions: {
+    // Diff library for file diffs and inline change highlights:
+    // 'jsdiff' (default) - the jsdiff package
+    // '@pierre/patches' - WebAssembly diff library
+    preferredDiffLib: 'jsdiff',
+
+    // Unchanged lines around each change (default: 4)
+    context: 4,
+
+    // Compare lines without leading and trailing whitespace (default: false)
+    ignoreWhitespace: false,
+
+    // Remove the CR of each CRLF before the diff (default: false)
+    stripTrailingCr: false,
+  },
 
   // ─────────────────────────────────────────────────────────────
   // LAYOUT & DISPLAY
@@ -357,7 +490,8 @@ const instance = new FileDiff({
   // (default: false)
   disableErrorHandling: false,
 
-  // Skip syntax highlighting for lines exceeding this length
+  // Max line length in characters. Longer lines skip syntax highlighting
+  // and show only their start, with a button to show the rest
   tokenizeMaxLineLength: 1000,
 
   // Fires after hydration, after DOM-committing render updates, and before
@@ -461,7 +595,8 @@ const instance = new FileDiff({
   // Fires on pointer up only:
   // - click => single-line range
   // - drag => final range at release
-  // Selection callbacks can still fire when line selection is enabled.
+  // Selection lifecycle callbacks also fire for a gutter utility gesture,
+  // even when line selection is disabled.
   // Can click a single line or apply to a drag interaction started pointer
   // down on the button
   onGutterUtilityClick(range) {
@@ -473,14 +608,22 @@ const instance = new FileDiff({
   // ─────────────────────────────────────────────────────────────
 
   // Diff header render callbacks receive FileDiffMetadata directly.
-  // This includes renderCustomHeader, renderHeaderPrefix, and
-  // renderHeaderMetadata.
+  // This includes renderCustomHeader, renderHeaderPrefix,
+  // renderHeaderFilenameSuffix, and renderHeaderMetadata.
   // renderHeaderPrefix renders at the beginning of the built-in header,
   // before the filename and icon.
+  // renderHeaderFilenameSuffix renders immediately after the displayed filename.
   // renderHeaderMetadata renders at the end of the built-in header,
   // after the +/- line metrics.
   // renderCustomHeader replaces the built-in header content entirely.
   //
+  // Render custom content at the beginning of the built-in header.
+  renderHeaderPrefix(fileDiff) {
+    const span = document.createElement('span');
+    span.textContent = fileDiff.type;
+    return span;
+  },
+
   // Render custom content at the end of the built-in header.
   renderHeaderMetadata(fileDiff) {
     const span = document.createElement('span');
@@ -488,7 +631,10 @@ const instance = new FileDiff({
     return span;
   },
 
-  // Render annotations on specific lines
+  // Render annotations on specific lines. Use lineNumber: 0 for a file-level
+  // annotation above the first hunk separator or diff row.
+  // The second argument is the FileDiffMetadata displayed with this
+  // annotation.
   renderAnnotation(annotation) {
     const element = document.createElement('div');
     element.textContent = annotation.metadata.threadId;
@@ -523,19 +669,28 @@ const instance = new FileDiff({
 
 // Render the diff
 instance.render({
+  // Use oldFile: null for a new file or newFile: null for a deleted file. Do
+  // not omit only one side.
   oldFile: { name: 'file.ts', contents: '...' },
   newFile: { name: 'file.ts', contents: '...' },
-  lineAnnotations: [{ side: 'additions', lineNumber: 5, metadata: {} }],
+  // Annotations passed with a new diff appear when that diff renders, which
+  // can wait for syntax highlighting. Until then the previous diff keeps its
+  // annotations.
+  lineAnnotations,
   containerWrapper: document.body,
 });
 
 // Update options (full replacement, not merge)
 instance.setOptions({ ...instance.options, diffStyle: 'unified' });
+instance.rerender();
 
 // Update line annotations after initial render
-instance.setLineAnnotations([
+lineAnnotations = [
+  { side: 'additions', lineNumber: 0, metadata: { threadId: 'file-summary' } },
   { side: 'additions', lineNumber: 5, metadata: { threadId: 'abc' } }
-]);
+];
+instance.setLineAnnotations(lineAnnotations);
+instance.rerender();
 
 // Programmatically control selected lines
 instance.setSelectedLines({
@@ -544,9 +699,6 @@ instance.setSelectedLines({
   side: 'additions',
   endSide: 'deletions',
 });
-
-// Force re-render (useful after changing options)
-instance.rerender();
 
 // Programmatically expand a collapsed hunk
 instance.expandHunk(0, 'down'); // hunkIndex, direction: 'up' | 'down' | 'both'
@@ -567,13 +719,32 @@ instance.cleanUp();`,
 // FILE PROPS
 // =============================================================================
 
-export const VANILLA_API_FILE_PROPS: PreloadFileOptions<undefined> = {
-  file: {
-    name: 'file_props.ts',
-    contents: `import { File, type TokenEventBase } from '@pierre/diffs';
+export const VANILLA_API_FILE_PROPS: PreloadFileOptions<undefined, undefined> =
+  {
+    file: {
+      name: 'file_props.ts',
+      contents: `import {
+  File,
+  type LineAnnotation,
+  type TokenEventBase,
+} from '@pierre/diffs';
+
+interface CommentMetadata {
+  commentId: string;
+}
+
+// Keep this array in application-owned storage when annotations can change.
+let lineAnnotations: LineAnnotation<CommentMetadata>[] = [
+  { lineNumber: 0, metadata: { commentId: 'file-summary' } },
+  {
+    // One-based line number in the file.
+    lineNumber: 5,
+    metadata: { commentId: 'abc' },
+  },
+];
 
 // All available options for the File class
-const instance = new File({
+const instance = new File<CommentMetadata>({
 
   // ─────────────────────────────────────────────────────────────
   // THEMING
@@ -590,9 +761,10 @@ const instance = new File({
   // 'dark' or 'light' - forces specific theme
   themeType: 'system',
 
-  // Choose the Shiki engine:
+  // Choose the highlighter backend:
   // 'shiki-js' (default) - JavaScript regex engine
   // 'shiki-wasm' - WASM Oniguruma engine
+  // 'highlights' - bundled WASM lexers
   preferredHighlighter: 'shiki-js',
 
   // ─────────────────────────────────────────────────────────────
@@ -613,7 +785,8 @@ const instance = new File({
   // (default: false)
   disableErrorHandling: false,
 
-  // Skip syntax highlighting for lines exceeding this length
+  // Max line length in characters. Longer lines skip syntax highlighting
+  // and show only their start, with a button to show the rest
   tokenizeMaxLineLength: 1000,
 
   // Fires after hydration, after DOM-committing render updates, and before
@@ -715,7 +888,8 @@ const instance = new File({
   // Fires on pointer up only:
   // - click => single-line range
   // - drag => final range at release
-  // Selection callbacks can still fire when line selection is enabled.
+  // Selection lifecycle callbacks also fire for a gutter utility gesture,
+  // even when line selection is disabled.
   // Can click a single line or apply to a drag interaction started pointer
   // down on the button
   onGutterUtilityClick(range) {
@@ -726,15 +900,33 @@ const instance = new File({
   // RENDER CALLBACKS
   // ─────────────────────────────────────────────────────────────
 
-  // Render custom content in the file header
+  // File header callbacks receive FileContents directly.
+  // renderHeaderPrefix renders at the beginning of the built-in header,
+  // before the filename.
+  // renderHeaderFilenameSuffix renders immediately after the displayed filename.
+  // renderHeaderMetadata renders at the end of the built-in header.
+  // renderCustomHeader replaces the built-in header content entirely.
+
+  // Render custom content at the beginning of the built-in header.
+  renderHeaderPrefix(file) {
+    const span = document.createElement('span');
+    span.textContent = file.name.endsWith('.generated.ts')
+      ? 'Generated'
+      : 'Source';
+    return span;
+  },
+
+  // Render custom content in the file header.
   renderHeaderMetadata(file) {
     const span = document.createElement('span');
     span.textContent = file.name;
     return span;
   },
 
-  // Render annotations on specific lines
+  // Render annotations on specific lines. Use lineNumber: 0 for a file-level
+  // annotation above the first file line.
   // Note: File uses LineAnnotation (no 'side' property)
+  // The second argument is the FileContents displayed with this annotation.
   renderAnnotation(annotation) {
     const element = document.createElement('div');
     element.textContent = annotation.metadata.commentId;
@@ -768,38 +960,45 @@ const instance = new File({
 // Render the file
 instance.render({
   file: { name: 'example.ts', contents: '...' },
-  lineAnnotations: [{ lineNumber: 5, metadata: {} }],
+  // Annotations passed with a new file appear when that file renders, which
+  // can wait for syntax highlighting. Until then the previous file keeps its
+  // annotations.
+  lineAnnotations,
   containerWrapper: document.body,
 });
 
 // Update options (full replacement, not merge)
 instance.setOptions({ ...instance.options, overflow: 'wrap' });
+instance.rerender();
 
 // Update line annotations after initial render
-instance.setLineAnnotations([
+lineAnnotations = [
+  { lineNumber: 0, metadata: { commentId: 'file-summary' } },
   { lineNumber: 5, metadata: { commentId: 'abc' } }
-]);
+];
+instance.setLineAnnotations(lineAnnotations);
+instance.rerender();
 
 // Programmatically control selected lines
 instance.setSelectedLines({ start: 3, end: 8 });
-
-// Force re-render (useful after changing options)
-instance.rerender();
 
 // Change the active theme type
 instance.setThemeType('dark'); // 'dark' | 'light' | 'system'
 
 // Clean up (removes DOM, event listeners, clears state)
 instance.cleanUp();`,
-  },
-  options,
-};
+    },
+    options,
+  };
 
 // =============================================================================
 // CUSTOM HUNK SEPARATORS
 // =============================================================================
 
-export const VANILLA_API_CUSTOM_HUNK_FILE: PreloadFileOptions<undefined> = {
+export const VANILLA_API_CUSTOM_HUNK_FILE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'hunks_example.ts',
     contents: `import { FileDiff } from '@pierre/diffs';
@@ -870,7 +1069,10 @@ const instance3 = new FileDiff({
 // RENDERERS (low-level)
 // =============================================================================
 
-export const VANILLA_API_HUNKS_RENDERER_FILE: PreloadFileOptions<undefined> = {
+export const VANILLA_API_HUNKS_RENDERER_FILE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'hunks_renderer_file.ts',
     contents: `import {
@@ -921,11 +1123,13 @@ const fullAST = instance.renderFullAST(result);`,
   options,
 };
 
-export const VANILLA_API_HUNKS_RENDERER_PATCH_FILE: PreloadFileOptions<undefined> =
-  {
-    file: {
-      name: 'hunks_renderer_patch.ts',
-      contents: `import {
+export const VANILLA_API_HUNKS_RENDERER_PATCH_FILE: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
+  file: {
+    name: 'hunks_renderer_patch.ts',
+    contents: `import {
   DiffHunksRenderer,
   type FileDiffMetadata,
   type HunksRenderResult,
@@ -975,9 +1179,9 @@ for (const patch of patches) {
     // Render hunks (async - waits for highlighter initialization)
     const result: HunksRenderResult = await instance.asyncRender(fileDiff);
 
-    // result contains hast nodes based on diffStyle:
-    // - 'unified' mode: unifiedGutterAST/unifiedContentAST
-    // - 'split' mode: additionsGutterAST/additionsContentAST and deletionsGutterAST/deletionsContentAST
+    // result.columns holds the keyed rows of each column, by diffStyle:
+    // - 'unified' mode: columns.unified
+    // - 'split' mode: columns.deletions and columns.additions
 
     // Render to complete HTML (includes <pre> and <code> wrappers)
     const fullHTML: string = instance.renderFullHTML(result);
@@ -997,11 +1201,14 @@ for (const patch of patches) {
     const fullAST = instance.renderFullAST(result);
   }
 }`,
-    },
-    options,
-  };
+  },
+  options,
+};
 
-export const VANILLA_API_FILE_RENDERER: PreloadFileOptions<undefined> = {
+export const VANILLA_API_FILE_RENDERER: PreloadFileOptions<
+  undefined,
+  undefined
+> = {
   file: {
     name: 'file_renderer.ts',
     contents: `import {
@@ -1020,7 +1227,8 @@ instance.setOptions({
   disableFileHeader: false,
   // Starting line number (useful for showing snippets)
   startingLineNumber: 1,
-  // Skip syntax highlighting for very long lines
+  // Max line length in characters. Longer lines skip syntax highlighting
+  // and show only their start, with a button to show the rest
   tokenizeMaxLineLength: 1000,
 });
 

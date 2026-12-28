@@ -6,8 +6,9 @@ import {
   FileTree,
   type FileTreeDropResult,
   type FileTreeMutationEvent,
+  type FileTreeOptions,
 } from '@pierre/trees';
-import type { FileTreePathOptions } from '@trees/_lib/fileTreePathOptions';
+import { useWindowScrollLock } from '@trees/_lib/useWindowScrollLock';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   memo,
@@ -28,6 +29,7 @@ import {
   getContextMenuSideOffset,
   getFloatingContextMenuTriggerStyle,
 } from '../_lib/getFloatingContextMenuTriggerStyle';
+import { useDemoInput } from '../_lib/useDemoInput';
 import {
   FILE_TREE_PROOF_VIEWPORT_HEIGHT,
   type TreesWorkloadDataPayload,
@@ -51,6 +53,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { useResettableState } from '@/lib/useResettableState';
 
 interface MainDemoClientProps {
   children: ReactNode;
@@ -300,6 +303,9 @@ function DemoMutationContextMenu({
   onDelete: () => void;
   onRename: () => void;
 }) {
+  // Keep the portaled menu anchored: the tree already blocks its own pane's
+  // scroll, and this blocks the window-level scroll the page owns.
+  useWindowScrollLock();
   const itemType = item.kind === 'directory' ? 'Folder' : 'File';
 
   return (
@@ -423,7 +429,7 @@ const HydratedMainDemoController = memo(function HydratedMainDemoController({
   treeMountId,
 }: {
   onTreeReady: (fileTree: FileTree | null) => void;
-  options: Omit<FileTreePathOptions, 'icons'>;
+  options: FileTreeOptions;
   treeMountId: string;
 }) {
   useEffect(() => {
@@ -473,24 +479,14 @@ export function MainDemoClient({
   const [iconMode, setIconMode] = useState<
     'complete' | 'custom' | 'minimal' | 'standard'
   >('complete');
-  const [pendingWorkloadName, setPendingWorkloadName] = useState(
-    workloadData.selectedWorkload.name
-  );
+  const selectedWorkloadName = workloadData.selectedWorkload.name;
+  // The optimistic selection is reconciled before a newly loaded workload
+  // renders.
+  const [pendingWorkloadName, setPendingWorkloadName] =
+    useResettableState(selectedWorkloadName);
 
-  useEffect(() => {
-    setPendingWorkloadName(workloadData.selectedWorkload.name);
-  }, [workloadData.selectedWorkload.name]);
-
-  const preparedInput = useMemo(
-    () =>
-      workloadData.pathsArePresorted
-        ? createPresortedPreparedInput(workloadData.paths)
-        : undefined,
-    [workloadData]
-  );
-  const sharedOptions = useMemo<
-    Omit<FileTreePathOptions, 'id' | 'preparedInput'>
-  >(
+  const input = useDemoInput(workloadData.paths);
+  const sharedOptions = useMemo<FileTreeOptions>(
     () => ({
       composition: {
         contextMenu: {
@@ -502,14 +498,14 @@ export function MainDemoClient({
       flattenEmptyDirectories: true,
       fileTreeSearchMode: 'hide-non-matches',
       initialExpandedPaths: workloadData.initialExpandedPaths,
-      paths: workloadData.paths,
+      ...input,
       search: true,
       stickyFolders: true,
       initialVisibleRowCount: FILE_TREE_PROOF_VIEWPORT_HEIGHT / 30,
     }),
-    [workloadData]
+    [input, workloadData]
   );
-  const currentPaths = sharedOptions.paths ?? workloadData.paths;
+  const currentPaths = workloadData.paths;
   const demoTargets = useMemo(
     () =>
       createMutationDemoTargets(
@@ -543,6 +539,7 @@ export function MainDemoClient({
       pathname,
       router,
       searchParams,
+      setPendingWorkloadName,
       startDemoStateTransition,
     ]
   );
@@ -612,7 +609,7 @@ export function MainDemoClient({
     [addLog]
   );
 
-  const options = useMemo<Omit<FileTreePathOptions, 'icons'>>(() => {
+  const options = useMemo<FileTreeOptions>(() => {
     return {
       ...sharedOptions,
       composition: {
@@ -707,7 +704,6 @@ export function MainDemoClient({
         addLog(`search: ${value ?? '<closed>'}`);
       },
       onSelectionChange: handleSelectionChange,
-      preparedInput,
       renaming: {
         onError: (error) => {
           addLog(`rename:error ${error}`);
@@ -726,7 +722,6 @@ export function MainDemoClient({
   }, [
     addLog,
     handleSelectionChange,
-    preparedInput,
     runMutation,
     sharedOptions,
     workloadData.selectedWorkload.name,
@@ -760,7 +755,7 @@ export function MainDemoClient({
           addLog(
             `upgrade: fetched ${fullPaths.length.toLocaleString()} paths + ${allExpandedPaths.length.toLocaleString()} expandable folders in ${Math.round(fetchedAt - fetchStartedAt).toString()}ms`
           );
-          fileTree.resetPaths(fullPaths, {
+          fileTree.resetPaths({
             initialExpandedPaths:
               expansionMode === 'all' ? allExpandedPaths : [],
             preparedInput: createPresortedPreparedInput(fullPaths),
@@ -895,16 +890,9 @@ export function MainDemoClient({
     }
 
     runMutation('reset demo tree', (tree) => {
-      tree.resetPaths(currentPaths, { preparedInput });
+      tree.resetPaths({ preparedInput: input.preparedInput });
     });
-  }, [
-    addLog,
-    currentPaths,
-    preparedInput,
-    runMutation,
-    runUpgrade,
-    upgradeDataUrl,
-  ]);
+  }, [addLog, input, runMutation, runUpgrade, upgradeDataUrl]);
   const handleSearchDocumentation = useCallback(() => {
     runSearchAction('search documentation', (tree) => {
       tree.setSearch('documentation');

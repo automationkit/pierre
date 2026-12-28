@@ -1,5 +1,4 @@
-import type { ElementContent, Element as HASTElement, Properties } from 'hast';
-import { toHtml } from 'hast-util-to-html';
+import type { ElementContent, Element as HASTElement } from 'hast';
 
 import {
   DEFAULT_COLLAPSED_CONTEXT_THRESHOLD,
@@ -12,23 +11,50 @@ import { areLanguagesAttached } from '../highlighter/languages/areLanguagesAttac
 import {
   getHighlighterIfLoaded,
   getSharedHighlighter,
+  HighlighterDisposedError,
 } from '../highlighter/shared_highlighter';
 import { areThemesAttached } from '../highlighter/themes/areThemesAttached';
+import {
+  DiffLayout,
+  type DiffLayoutInput,
+  type DiffLayoutOptions,
+} from '../layout/DiffLayout';
+import {
+  columnCells,
+  type LayoutColumns,
+  type LineDecoration,
+  type LineKey,
+  type RenderedLineContext,
+  type RowKey,
+  type SplitInjectedRowPlacement,
+  type SplitLineDecorationProps,
+  type UnifiedInjectedRowPlacement,
+  type UnifiedLineDecorationProps,
+} from '../layout/RowSpec';
+import { DiffModel, type StartSessionOptions } from '../model/DiffModel';
+import type {
+  DiffModelChange,
+  DocumentLineChange,
+  DocumentLines,
+} from '../model/types';
+import { LineCuts, type LineExpansion } from '../rows/LineCuts';
+import { RowSource } from '../rows/RowSource';
 import type {
   AnnotationLineMap,
   AnnotationSpan,
+  BaseCodeOptions,
   BaseDiffOptions,
   BaseDiffOptionsWithDefaults,
-  CodeColumnType,
   CustomPreProperties,
   DiffLineAnnotation,
   DiffsHighlighter,
+  ExpandedHunksMap,
   ExpansionDirections,
   FileDiffMetadata,
   FileHeaderRenderMode,
+  HighlightedToken,
   HunkData,
   HunkExpansionRegion,
-  HunkSeparators,
   LineTypes,
   RenderDiffOptions,
   RenderDiffResult,
@@ -37,78 +63,63 @@ import type {
   SupportedLanguages,
   ThemedDiffResult,
 } from '../types';
+import { addMissingRows } from '../utils/addMissingRows';
 import { areDiffRenderOptionsEqual } from '../utils/areDiffRenderOptionsEqual';
 import { areDiffTargetsEqual } from '../utils/areDiffTargetsEqual';
 import { areRenderRangesEqual } from '../utils/areRenderRangesEqual';
+import { areThemesEqual } from '../utils/areThemesEqual';
 import { createAnnotationElement as createDefaultAnnotationElement } from '../utils/createAnnotationElement';
 import { createContentColumn } from '../utils/createContentColumn';
-import { createEmptyRowBuffer } from '../utils/createEmptyRowBuffer';
 import { createFileHeaderElement } from '../utils/createFileHeaderElement';
-import { createNoNewlineElement } from '../utils/createNoNewlineElement';
 import { createPreElement } from '../utils/createPreElement';
-import { createSeparator } from '../utils/createSeparator';
+import { endsWithNewline } from '../utils/endsWithNewline';
 import { getFiletypeFromFileName } from '../utils/getFiletypeFromFileName';
 import { getHighlighterOptions } from '../utils/getHighlighterOptions';
-import { getHunkSeparatorSlotName } from '../utils/getHunkSeparatorSlotName';
+import { getHighlighterThemeStyles } from '../utils/getHighlighterThemeStyles';
 import { getLineAnnotationName } from '../utils/getLineAnnotationName';
-import { getTotalLineCountFromHunks } from '../utils/getTotalLineCountFromHunks';
-import {
-  createGutterGap,
-  createGutterItem,
-  createGutterWrapper,
-  createHastElement,
-} from '../utils/hast_utils';
+import { createGutterWrapper, createHastElement } from '../utils/hast_utils';
+import { hastToHtml } from '../utils/hastToHtml';
 import { isDefaultRenderRange } from '../utils/isDefaultRenderRange';
 import { isDiffPlainText } from '../utils/isDiffPlainText';
-import type { DiffLineMetadata } from '../utils/iterateOverDiff';
-import { iterateOverDiff } from '../utils/iterateOverDiff';
 import { renderDiffWithHighlighter } from '../utils/renderDiffWithHighlighter';
-import { shouldUseTokenTransformer } from '../utils/shouldUseTokenTransformer';
+import { reportEditWithoutTokenTransformer } from '../utils/reportEditWithoutTokenTransformer';
+import { resolvePreferredHighlighter } from '../utils/resolvePreferredHighlighter';
+import { growExpandedRegion } from '../utils/virtualDiffLayout';
 import type { WorkerPoolManager } from '../worker';
-
-interface PushLineWithAnnotation {
-  diffStyle: 'unified' | 'split';
-  type: 'context' | 'context-expanded' | 'change';
-
-  deletionLine?: ElementContent;
-  additionLine?: ElementContent;
-
-  unifiedSpan?: AnnotationSpan;
-  deletionSpan?: AnnotationSpan;
-  additionSpan?: AnnotationSpan;
-
-  createAnnotationElement(span: AnnotationSpan): HASTElement;
-  context: ProcessContext;
-}
+import { isHandledWorkerPoolError } from '../worker/errors';
+import { LocalHighlight } from './LocalHighlight';
 
 interface GetRenderOptionsReturn {
   options: RenderDiffOptions;
   forceHighlight: boolean;
 }
 
-interface PushSeparatorProps {
-  hunkIndex: number;
-  collapsedLines: number;
-  rangeSize: number;
-  hunkSpecs: string | undefined;
-  isFirstHunk: boolean;
-  isLastHunk: boolean;
-  isExpandable: boolean;
+interface PendingHighlightResult extends RenderDiffResult {
+  diff: FileDiffMetadata;
+  highlighted: boolean;
 }
 
-interface ProcessContext {
-  rowCount: number;
-  expansionLineCount: number;
-  hunkSeparators: HunkSeparators;
-  unifiedContentAST: ElementContent[];
-  deletionsContentAST: ElementContent[];
-  additionsContentAST: ElementContent[];
-  unifiedGutterAST: HASTElement;
-  deletionsGutterAST: HASTElement;
-  additionsGutterAST: HASTElement;
-  hunkData: HunkData[];
-  pushToGutter(type: CodeColumnType, element: HASTElement): void;
-  incrementRowCount(count?: number): void;
+interface DiffRenderCache extends RenderedDiffASTCache {
+  // hydrate() describes DOM that already exists, even when no reusable AST
+  // was available for that server-rendered content.
+  hydrated?: boolean;
+  // The lines the result's rows were highlighted for, by id and text, taken
+  // when the result is stored for a diff being edited. Rows bind to these,
+  // so later edits cannot pair a row with the wrong line.
+  lines?: HighlightedLines;
+}
+
+// A row source with the highlight result and the model its rows are
+// bound to.
+interface BoundRowSource<TResult, TModel> {
+  result: TResult;
+  source: RowSource;
+  model: TModel;
+}
+
+interface HighlightedLines {
+  ids: readonly number[];
+  texts: readonly string[];
 }
 
 export interface DiffHunksRendererOptions extends BaseDiffOptions {
@@ -122,71 +133,34 @@ export interface DiffHunksRendererOptionsWithDefaults extends Omit<
   headerRenderMode: FileHeaderRenderMode;
 }
 
-export interface UnifiedLineDecorationProps {
-  type: 'context' | 'context-expanded' | 'change';
-  lineType: LineTypes;
-  additionLineIndex: number | undefined;
-  deletionLineIndex: number | undefined;
-}
-
-export interface SplitLineDecorationProps {
-  side: 'deletions' | 'additions';
-  type: 'context' | 'context-expanded' | 'change';
-  lineIndex: number | undefined;
-}
-
-export interface LineDecoration {
-  gutterLineType: LineTypes;
-  gutterProperties?: Properties;
-  contentProperties?: Properties;
-}
-
-interface PendingSplitContext {
-  size: number;
-  side: 'additions' | 'deletions' | undefined;
-  increment(): void;
-  flush(): void;
-}
-
-export interface RenderedLineContext {
-  type: 'context' | 'context-expanded' | 'change';
-  hunkIndex: number;
-  lineIndex: number;
-  unifiedLineIndex: number;
-  splitLineIndex: number;
-  deletionLine?: DiffLineMetadata;
-  additionLine?: DiffLineMetadata;
-}
-
-export interface InjectedRow {
-  content: HASTElement;
-  gutter: HASTElement;
-}
-
-export interface SplitInjectedRow {
-  deletion: InjectedRow | undefined;
-  addition: InjectedRow | undefined;
-}
-
-export interface UnifiedInjectedRowPlacement {
-  before?: InjectedRow[];
-  after?: InjectedRow[];
-}
-
-export interface SplitInjectedRowPlacement {
-  before?: SplitInjectedRow[];
-  after?: SplitInjectedRow[];
-}
+export type {
+  InjectedRow,
+  LineDecoration,
+  RenderedLineContext,
+  SplitInjectedRow,
+  SplitInjectedRowPlacement,
+  SplitLineDecorationProps,
+  UnifiedInjectedRowPlacement,
+  UnifiedLineDecorationProps,
+} from '../layout/RowSpec';
 
 export interface HunksRenderResult {
-  unifiedGutterAST: ElementContent[] | undefined;
-  unifiedContentAST: ElementContent[] | undefined;
-  deletionsGutterAST: ElementContent[] | undefined;
-  deletionsContentAST: ElementContent[] | undefined;
-  additionsGutterAST: ElementContent[] | undefined;
-  additionsContentAST: ElementContent[] | undefined;
+  fileDiff: FileDiffMetadata;
+  /** The rows of each column, keyed, for patching the DOM by row. */
+  columns: LayoutColumns;
+  /**
+   * True when every row was built anew, as after a new highlight result, so
+   * writing the columns whole beats patching rows one by one.
+   */
+  allRowsChanged: boolean;
+  /**
+   * The rows that differ from the last result, per column, when an edit's
+   * lines were the only change since it: the DOM patches these by key
+   * instead of walking `columns`. Undefined when the window was laid out
+   * anew.
+   */
+  patched: LayoutColumns | undefined;
   hunkData: HunkData[];
-  css: string;
   preNode: HASTElement;
   headerElement: HASTElement | undefined;
   totalLines: number;
@@ -197,52 +171,477 @@ export interface HunksRenderResult {
   bufferAfter: number;
 }
 
+// What a collapsed diff shows: its header and the theme's styles.
+export interface CollapsedDiffRenderResult {
+  headerElement: HASTElement | undefined;
+  themeStyles: string;
+  baseThemeType: 'light' | 'dark' | undefined;
+}
+
 let instanceId = -1;
 
 export class DiffHunksRenderer<LAnnotation = undefined> {
   readonly __id: string = `diff-hunks-renderer:${++instanceId}`;
 
-  private highlighter: DiffsHighlighter | undefined;
+  // The latest diff requested by the component. The render cache may
+  // intentionally keep displaying an older highlighted diff while this one
+  // is highlighted in the background.
   private diff: FileDiffMetadata | undefined;
 
+  public readonly lineCuts: LineCuts = new LineCuts();
   private expandedHunks = new Map<number, HunkExpansionRegion>();
 
+  // The annotations last given, so setLineAnnotations can tell an unchanged
+  // list apart and keep the maps below as they are. The layout only patches
+  // rows instead of walking when the maps are the same objects it read last
+  // time, and the component passes a new list on every render.
+  private annotationList: DiffLineAnnotation<LAnnotation>[] = [];
   private deletionAnnotations: AnnotationLineMap<LAnnotation> = {};
   private additionAnnotations: AnnotationLineMap<LAnnotation> = {};
 
-  private computedLang: SupportedLanguages = 'text';
-  private renderCache: RenderedDiffASTCache | undefined;
+  private computedLangs: SupportedLanguages[] = ['text'];
+  private renderCache: DiffRenderCache | undefined;
+  // Completed background work waits here until the next render can update its
+  // DOM and layout together.
+  private pendingHighlightResult: PendingHighlightResult | undefined;
+  // Places rows for a render. Created on first use so subclass options are
+  // in place, and kept so unchanged rows come back as the same objects.
+  private layout: DiffLayout<LAnnotation> | undefined;
+  // Where the rows of the rendered diff come from: the highlight result, plus
+  // the tokens the editor sends for lines it has changed, keyed by line id.
+  private rowSource: BoundRowSource<ThemedDiffResult, DiffModel> | undefined;
+  // The DiffModel for the diff currently rendered. While an editor is
+  // attached, this is the model its edits are applied to.
+  private model: DiffModel | undefined;
+  // True while an editor is attached. Rendering then stays on the main thread
+  // with the token spans the editor reads, and the worker pool is left alone.
+  private editSessionActive = false;
+  private localHighlight?: LocalHighlight;
 
   constructor(
     public options: DiffHunksRendererOptions = { theme: DEFAULT_THEMES },
+    private annotationSlotName: (
+      annotation: DiffLineAnnotation<LAnnotation>
+    ) => string = getLineAnnotationName,
     private onRenderUpdate?: () => unknown,
     private workerManager?: WorkerPoolManager | undefined
-  ) {
-    if (workerManager?.isWorkingPool() !== true) {
-      this.highlighter = areThemesAttached(options.theme ?? DEFAULT_THEMES)
-        ? getHighlighterIfLoaded()
-        : undefined;
-    }
-  }
+  ) {}
 
   public cleanUp(): void {
+    this.endEditSession();
     this.recycle();
+    this.lineCuts.clear();
     this.expandedHunks.clear();
     this.workerManager = undefined;
     this.onRenderUpdate = undefined;
   }
 
   public recycle(): void {
-    this.highlighter = undefined;
+    this.localHighlight?.cancel();
     this.diff = undefined;
-    this.clearRenderCache();
+    if (this.editSessionActive) {
+      this.workerManager?.cancelLocalThemeRender(this);
+      // A recycled editor keeps its document and undo history while offscreen,
+      // so its rows and model are kept with it.
+      if (this.renderCache != null) {
+        this.renderCache.renderRange = undefined;
+      }
+      this.pendingHighlightResult = undefined;
+    } else {
+      this.clearRenderCache();
+    }
+    this.annotationList = [];
     this.additionAnnotations = {};
     this.deletionAnnotations = {};
     this.workerManager?.cleanUpTasks(this);
   }
 
+  /**
+   * Starts editing `inputDiff`'s new file and returns the diff being edited,
+   * a copy that edits change in place. Rows come from the input diff's
+   * highlighted rows while a line is unchanged, and from the editor's tokens
+   * once it has sent some.
+   */
+  public startEditSession(
+    inputDiff: FileDiffMetadata,
+    options: Omit<StartSessionOptions, 'parseDiffOptions'> = {}
+  ): FileDiffMetadata {
+    const model = DiffModel.startEditSession(inputDiff, {
+      ...options,
+      parseDiffOptions: this.options.parseDiffOptions,
+    });
+    const { rowSource } = this;
+    const renderCache = this.promoteReadyResult(inputDiff) ?? this.renderCache;
+    this.editSessionActive = true;
+    this.model = model;
+    this.diff = model.diff;
+    this.pendingHighlightResult = undefined;
+    const { options: renderOptions } = this.getRenderOptions(model.diff);
+    // Reuse the input diff's highlighted rows when the session starts from the
+    // input's own lines and the rows carry the token spans the editor reads;
+    // otherwise the edited diff is highlighted again on its first render.
+    if (
+      renderCache?.result != null &&
+      renderCache.highlighted &&
+      model.diff.additionLines === inputDiff.additionLines &&
+      areDiffTargetsEqual(renderCache.diff, inputDiff) &&
+      areDiffRenderOptionsEqual(renderCache.options, renderOptions)
+    ) {
+      const { result } = renderCache;
+      const lines = {
+        ids: model.lineIds(),
+        texts: model.diff.additionLines.slice(),
+      };
+      this.renderCache = {
+        diff: model.diff,
+        options: renderOptions,
+        highlighted: true,
+        result,
+        renderRange: renderCache.renderRange,
+        lines,
+      };
+      // The rows on screen become the session's rows, keyed by its line ids,
+      // so its first render changes nothing.
+      if (rowSource != null && rowSource.result === result) {
+        rowSource.source.setHighlightRows({
+          deletionRows: result.code.deletionLines,
+          additionRows: result.code.additionLines,
+          additionLines: lines.texts,
+          lineIds: lines.ids,
+        });
+        this.layout?.invalidateLines();
+        rowSource.model = model;
+      } else {
+        this.rowSource = undefined;
+      }
+    } else {
+      if (
+        renderCache != null &&
+        renderCache.options.useTokenTransformer !== true
+      ) {
+        reportEditWithoutTokenTransformer(model.diff.name);
+      }
+      this.renderCache = undefined;
+      this.rowSource = undefined;
+    }
+    return model.diff;
+  }
+
+  // Returns the render cache a ready highlight result for `diff` would give,
+  // or undefined when none is ready. Read before a session starts, since a
+  // session does not look at the pool's results.
+  private promoteReadyResult(
+    diff: FileDiffMetadata
+  ): DiffRenderCache | undefined {
+    const { options } = this.getRenderOptions(diff);
+    const ready = this.getReadyRenderResult(diff, options);
+    return ready != null
+      ? { ...ready, diff, renderRange: undefined }
+      : undefined;
+  }
+
+  /**
+   * Applies one change of the editor's document to the diff being edited,
+   * with the tokens the editor produced for it. Returns what changed besides
+   * the text: the line delta and whether collapsed regions moved.
+   */
+  public applyChange(
+    change: DocumentLineChange,
+    document: DocumentLines,
+    tokens?: ReadonlyMap<number, HighlightedToken[]>
+  ): DiffModelChange {
+    const model = this.requireSession();
+    const result = model.applyChange(change, document, {
+      parseDiffOptions: this.options.parseDiffOptions,
+      expandedHunks: this.expandedHunks,
+    });
+    this.expandedHunks = result.expandedHunks;
+    if (result.removedLineIds.length > 0) {
+      this.editSessionRows(model).source.forgetLines(result.removedLineIds);
+      this.layout?.forgetLines(result.removedLineIds);
+    }
+    // Rows move, appear or change type when the line count or the hunks
+    // change, when collapsed regions move, or when a batch removed lines and
+    // added others at the same count; otherwise the changed lines' rows and
+    // their pairs' are the only ones that differ.
+    if (
+      result.lineDelta !== 0 ||
+      result.removedLineIds.length > 0 ||
+      result.regionsChanged ||
+      result.hunksChanged
+    ) {
+      this.layout?.invalidateLines();
+    } else {
+      this.layout?.markLines(result.changedLines);
+    }
+    if (tokens != null) {
+      this.setTokens(tokens);
+    }
+    return result;
+  }
+
+  /**
+   * Stores tokens the editor produced in the background. Returns the lines
+   * whose rows changed.
+   */
+  public setTokens(tokens: ReadonlyMap<number, HighlightedToken[]>): number[] {
+    const model = this.requireSession();
+    const rows = this.editSessionRows(model).source;
+    const changed: number[] = [];
+    for (const [line, lineTokens] of tokens) {
+      if (rows.setTokens(model.lineId(line), lineTokens)) {
+        changed.push(line);
+      }
+    }
+    this.layout?.markLines(changed);
+    return changed;
+  }
+
+  /** The key of the row showing a line of the editor's document. */
+  public lineKey(line: number): LineKey | undefined {
+    const model = this.requireSession();
+    return line >= 0 && line < model.lineCount
+      ? `a${model.lineId(line)}`
+      : undefined;
+  }
+
+  /** The document line a row key shows, or undefined for other rows. */
+  public lineOfKey(key: RowKey): number | undefined {
+    const model = this.requireSession();
+    return key.startsWith('a') ? model.lineOf(Number(key.slice(1))) : undefined;
+  }
+
+  /**
+   * The document line where editing continues from an old-file line number
+   * (a read-only row's `data-line`), or undefined outside every hunk.
+   */
+  public editLineFor(deletionLineNumber: number): number | undefined {
+    return this.requireSession().editLineFor(deletionLineNumber);
+  }
+
+  /**
+   * Called when the editor detaches. Recomputes the hunks as a fresh diff of
+   * the final text would, keeping context the user expanded, then leaves
+   * edit mode. The rows stay until another diff renders. Returns whether the
+   * hunks changed.
+   */
+  public endEditSession(): boolean {
+    const model = this.editSessionActive ? this.model : undefined;
+    let changed = false;
+    if (model != null) {
+      const { collapsedContextThreshold } = this.getOptionsWithDefaults();
+      const finished = model.finish(collapsedContextThreshold, {
+        parseDiffOptions: this.options.parseDiffOptions,
+        expandedHunks: this.expandedHunks,
+      });
+      changed = finished.changed;
+      this.expandedHunks = finished.expandedHunks;
+    }
+    this.editSessionActive = false;
+    this.pendingHighlightResult = undefined;
+    if (this.diff == null) {
+      this.clearRenderCache();
+    }
+    return changed;
+  }
+
+  private requireSession(): DiffModel {
+    const { model } = this;
+    if (!this.editSessionActive || model == null || !model.live) {
+      throw new Error('DiffHunksRenderer: no edit session is active');
+    }
+    return model;
+  }
+
+  // The session's row source. Until a highlight result exists it is empty,
+  // so rows come from the editor's tokens and the diff's text, and its empty
+  // result has no theme styles to replace the ones already applied.
+  private editSessionRows(
+    model: DiffModel
+  ): BoundRowSource<ThemedDiffResult, DiffModel> {
+    const { rowSource } = this;
+    if (rowSource != null && rowSource.model === model) {
+      return rowSource;
+    }
+    const source = new RowSource({
+      deletionRows: [],
+      additionRows: [],
+      additionLines: [],
+      lineIds: [],
+    });
+    return (this.rowSource = {
+      result: {
+        code: { additionLines: [], deletionLines: [] },
+        themeStyles: '',
+        baseThemeType: undefined,
+      },
+      source,
+      model,
+    });
+  }
+
+  /**
+   * Whether the rows on screen are ones the editor can update in place: laid
+   * out from a highlighted result that carries the token spans it reads.
+   */
+  public editorRenderReady(): boolean {
+    const { renderCache, rowSource } = this;
+    return (
+      renderCache?.options.useTokenTransformer === true &&
+      renderCache.highlighted &&
+      renderCache.result != null &&
+      rowSource?.result === renderCache.result
+    );
+  }
+
+  // An edit session renders the empty line after the new file's final line
+  // break as a row of its own.
+  public includesTrailingNewline(): boolean {
+    return this.editSessionActive;
+  }
+
+  // Whether the diff gets that row: a session is active and the new file
+  // ends with a line break.
+  public hasTrailingNewlineRow(diff: FileDiffMetadata): boolean {
+    return this.includesTrailingNewline() && endsWithNewline(diff, 'additions');
+  }
+
+  // "No newline at end of file" markers are hidden while editing.
+  public showsNoNewlineMarkers(): boolean {
+    return !this.editSessionActive;
+  }
+
+  /**
+   * Re-highlights the current diff in the background and stages the fresh
+   * result for the next render. Needed after an edit session's exit recompute:
+   * session passes plain-fill shifted lines in the cached result, and the
+   * recompute mutates the keyless session diff in place, so object identity
+   * alone would otherwise treat the stale highlight as current forever. The
+   * current result — content-correct, mostly highlighted — keeps rendering
+   * until the fresh one is promoted, so no interim paint drops highlighting.
+   */
+  public refreshHighlightedResult(): Promise<void> {
+    const { diff, renderCache, workerManager } = this;
+    if (
+      diff == null ||
+      renderCache == null ||
+      !areDiffTargetsEqual(renderCache.diff, diff) ||
+      isDiffPlainText(diff) ||
+      isDiffMassive(diff, this.getTokenizeMaxLength())
+    ) {
+      return Promise.resolve();
+    }
+    // The pool's diff cache is keyed by cacheKey, so a worker refresh needs
+    // one; a keyless diff uses the local highlighter fallback below instead.
+    if (
+      !this.editSessionActive &&
+      workerManager?.isWorkingPool() === true &&
+      diff.cacheKey != null
+    ) {
+      workerManager.evictDiffFromCache(diff.cacheKey);
+      return workerManager
+        .primeDiffHighlightCache(diff)
+        .then(() => {
+          this.applyRefreshedResult(
+            diff,
+            workerManager.getDiffResultCache(diff)
+          );
+        })
+        .catch((error: unknown) => {
+          // A canceled prime leaves the current result in place.
+          if (!isHandledWorkerPoolError(error)) {
+            this.onHighlightError(error);
+          }
+        });
+    }
+    return this.asyncHighlight(diff)
+      .then((fresh) => this.applyRefreshedResult(diff, fresh))
+      .catch((error: unknown) => this.onHighlightError(error));
+  }
+
+  // Holds a freshly highlighted result for the next render transaction, unless
+  // the renderer moved on while the highlight ran (new diff, options change,
+  // or a new edit session whose passes the fresh result wouldn't reflect).
+  private applyRefreshedResult(
+    diff: FileDiffMetadata,
+    fresh: RenderDiffResult | undefined
+  ): void {
+    const { diff: currentDiff, renderCache } = this;
+    if (
+      fresh == null ||
+      currentDiff == null ||
+      renderCache == null ||
+      !areDiffTargetsEqual(currentDiff, diff) ||
+      !areDiffTargetsEqual(renderCache.diff, diff) ||
+      this.editSessionActive
+    ) {
+      return;
+    }
+    const { options } = this.getRenderOptions(currentDiff);
+    if (!areDiffRenderOptionsEqual(options, fresh.options)) {
+      return;
+    }
+    this.pendingHighlightResult = {
+      diff: currentDiff,
+      options: fresh.options,
+      highlighted: true,
+      result: fresh.result,
+    };
+    this.onRenderUpdate?.();
+  }
+
+  public get diffCache(): FileDiffMetadata | undefined {
+    return this.renderCache?.diff ?? this.diff;
+  }
+
+  private waitForLocalTheme(langs: SupportedLanguages[] = []): boolean {
+    const { workerManager, onRenderUpdate, diff } = this;
+    if (onRenderUpdate == null) {
+      return false;
+    }
+    if (workerManager != null) {
+      return workerManager.renderWhenLocalThemeLoads(
+        this,
+        onRenderUpdate,
+        langs
+      );
+    }
+    if (langs.length === 0 || this.renderCache?.hydrated === true) {
+      return false;
+    }
+
+    const { theme } = this.options;
+    this.localHighlight ??= new LocalHighlight();
+    this.localHighlight.start(
+      getHighlighterOptions(langs, this.options),
+      this,
+      () =>
+        !this.editSessionActive &&
+        areDiffTargetsEqual(this.diff, diff) &&
+        areThemesEqual(this.options.theme, theme)
+    );
+    return true;
+  }
+
   public clearRenderCache(): void {
+    this.localHighlight?.cancel();
+    this.workerManager?.cancelLocalThemeRender(this);
     this.renderCache = undefined;
+    this.pendingHighlightResult = undefined;
+    this.layout = undefined;
+    if (this.editSessionActive) {
+      // Rows built from the editor's tokens carry one theme; the highlight
+      // that follows replaces them.
+      this.rowSource?.source.forgetTokens();
+    } else {
+      this.rowSource = undefined;
+      this.model = undefined;
+    }
+  }
+
+  public expandLine(target: LineExpansion): void {
+    this.lineCuts.expand(target);
+    this.layout?.invalidateLines();
   }
 
   public setOptions(options: DiffHunksRendererOptions): void {
@@ -259,37 +658,62 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     expansionLineCount: number = this.getOptionsWithDefaults()
       .expansionLineCount
   ): void {
-    const region = {
-      ...(this.expandedHunks.get(index) ?? {
-        fromStart: 0,
-        fromEnd: 0,
-      }),
-    };
-    if (direction === 'up' || direction === 'both') {
-      region.fromStart += expansionLineCount;
-    }
-    if (direction === 'down' || direction === 'both') {
-      region.fromEnd += expansionLineCount;
+    this.expandedHunks.set(
+      index,
+      growExpandedRegion(
+        this.expandedHunks.get(index),
+        direction,
+        expansionLineCount
+      )
+    );
+    this.handleExpansionChange();
+  }
+
+  // Runs after the expansion state changes, however it changed.
+  private handleExpansionChange(): void {
+    // If we expand from a partial diff, there's nothing to invalidate now,
+    // we'll wait till we're done with the fetch, which will then clear out the
+    // necessary caches
+    if (this.diff?.isPartial === true) {
+      return;
     }
     // NOTE(amadeus): If our render cache is not highlighted, we need to clear
-    // it, otherwise we won't have the correct AST lines
+    // it, otherwise we won't have the correct AST lines. Clearing is safe
+    // mid-edit-session even though the dirty cache carries live edits: both
+    // session hunk-update paths keep diff.additionLines current every pass,
+    // so the rebuilt AST reproduces the live document.
     if (this.renderCache?.highlighted !== true) {
       this.clearRenderCache();
     }
-    this.expandedHunks.set(index, region);
+    // The expansion moves rows, and the layout cannot see that on its own.
+    this.layout?.invalidateLines();
   }
 
   public getExpandedHunk(hunkIndex: number): HunkExpansionRegion {
     return this.expandedHunks.get(hunkIndex) ?? DEFAULT_EXPANDED_REGION;
   }
 
-  public getExpandedHunksMap(): Map<number, HunkExpansionRegion> {
+  public getExpandedHunksMap(): ExpandedHunksMap {
     return this.expandedHunks;
+  }
+
+  /** Replace the whole expansion state, such as with a pending one. */
+  public setExpandedHunksMap(expandedHunks: ExpandedHunksMap): void {
+    this.expandedHunks = expandedHunks;
+    this.handleExpansionChange();
   }
 
   public setLineAnnotations(
     lineAnnotations: DiffLineAnnotation<LAnnotation>[]
   ): void {
+    const { annotationList } = this;
+    if (
+      lineAnnotations === annotationList ||
+      (lineAnnotations.length === 0 && annotationList.length === 0)
+    ) {
+      return;
+    }
+    this.annotationList = lineAnnotations;
     this.additionAnnotations = {};
     this.deletionAnnotations = {};
     for (const annotation of lineAnnotations) {
@@ -307,38 +731,51 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     }
   }
 
-  protected getUnifiedLineDecoration({
+  // The decoration and injected-row hooks feed the layout, which reuses rows
+  // whose inputs are the same values as last render. What they return is
+  // treated as immutable once returned; return a new object to change a row.
+  public getUnifiedLineDecoration({
     lineType,
   }: UnifiedLineDecorationProps): LineDecoration {
-    return { gutterLineType: lineType };
-  }
-
-  protected getSplitLineDecoration({
-    side,
-    type,
-  }: SplitLineDecorationProps): LineDecoration {
-    if (type !== 'change') {
-      return { gutterLineType: type };
-    }
     return {
-      gutterLineType:
-        side === 'deletions' ? 'change-deletion' : 'change-addition',
+      gutterLineType: lineType,
+      contentProperties: {
+        'data-line-type': lineType,
+      },
     };
   }
 
-  protected createAnnotationElement(span: AnnotationSpan): HASTElement {
+  public getSplitLineDecoration({
+    side,
+    type,
+  }: SplitLineDecorationProps): LineDecoration {
+    const lineType: LineTypes =
+      type === 'change'
+        ? side === 'deletions'
+          ? 'change-deletion'
+          : 'change-addition'
+        : type;
+    return {
+      gutterLineType: lineType,
+      contentProperties: {
+        'data-line-type': lineType,
+      },
+    };
+  }
+
+  public createAnnotationElement(span: AnnotationSpan): HASTElement {
     return createDefaultAnnotationElement(span);
   }
 
   // Unified hook returns extra rows that render before/after the current line.
-  declare protected getUnifiedInjectedRowsForLine?: (
+  public getUnifiedInjectedRowsForLine?(
     ctx: RenderedLineContext
-  ) => UnifiedInjectedRowPlacement | undefined;
+  ): UnifiedInjectedRowPlacement | undefined;
 
   // Split hook returns extra rows per side before/after the current line.
-  declare protected getSplitInjectedRowsForLine?: (
+  public getSplitInjectedRowsForLine?(
     ctx: RenderedLineContext
-  ) => SplitInjectedRowPlacement | undefined;
+  ): SplitInjectedRowPlacement | undefined;
 
   protected getOptionsWithDefaults(): DiffHunksRendererOptionsWithDefaults {
     const {
@@ -389,11 +826,18 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     };
   }
 
-  private async initializeHighlighter(): Promise<DiffsHighlighter> {
-    this.highlighter = await getSharedHighlighter(
-      getHighlighterOptions(this.computedLang, this.options)
+  public initializeHighlighter(
+    langs: SupportedLanguages[] = this.computedLangs
+  ): Promise<DiffsHighlighter> {
+    return getSharedHighlighter(
+      getHighlighterOptions(langs, {
+        theme: this.getLocalHighlightTheme(),
+        preferredHighlighter: resolvePreferredHighlighter(
+          this.workerManager,
+          this.options
+        ),
+      })
     );
-    return this.highlighter;
   }
 
   public hydrate(diff: FileDiffMetadata | undefined): void {
@@ -409,36 +853,138 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     }
     this.renderCache ??= {
       diff,
+      hydrated: true,
       highlighted: !massiveDiff && !isDiffPlainText(diff),
       options,
       result: massiveDiff ? undefined : cache?.result,
       renderRange: undefined,
     };
-    if (this.workerManager?.isWorkingPool() === true) {
+    const workerManager = this.getHighlightWorkerManager(diff);
+    if (workerManager != null) {
       if (this.renderCache.result == null && !massiveDiff) {
         // We should only kick off a preload of the AST if we have a WorkerPool
-        this.workerManager.highlightDiffAST(this, this.diff);
+        workerManager.highlightDiffAST(this, this.diff);
       }
     }
-    // Lets attempt to get the highlighter/languages ready immediately
-    else if (this.highlighter == null) {
-      this.computedLang = diff.lang ?? getFiletypeFromFileName(diff.name);
-      void this.initializeHighlighter();
+    // Lets attempt to get the highlighter/languages ready immediately, unless
+    // deferHydrationHighlight defers it to the first render that needs it
+    else if (
+      this.options.deferHydrationHighlight !== true &&
+      getHighlighterIfLoaded({ theme: this.getLocalHighlightTheme() }) == null
+    ) {
+      this.computedLangs = getDiffLanguages(diff);
+      void this.initializeHighlighter().catch((error: unknown) => {
+        if (!(error instanceof HighlighterDisposedError)) {
+          this.onHighlightError(error);
+        }
+      });
     }
+  }
+
+  /**
+   * Whether a session started now would throw away a pool highlight that is
+   * still on its way: the pool highlights `diff` with the token spans the
+   * editor reads, and that result is neither rendered nor ready to render.
+   * The pool task is joined through the diff's cache key, so a diff without
+   * one is never waited on, and neither is one the pool already refused: a
+   * session highlights that diff locally, as a read-only render of it stays
+   * plain.
+   */
+  public awaitsPoolHighlight(diff: FileDiffMetadata): boolean {
+    const workerManager = this.getHighlightWorkerManager(diff);
+    if (
+      workerManager == null ||
+      diff.cacheKey == null ||
+      workerManager.didHighlightFail(diff)
+    ) {
+      return false;
+    }
+    const options = workerManager.getDiffRenderOptions();
+    return (
+      options.useTokenTransformer === true &&
+      (diff.additionLines.length > 0 || diff.deletionLines.length > 0) &&
+      !isDiffPlainText(diff) &&
+      !isDiffMassive(diff, this.getTokenizeMaxLength()) &&
+      !this.hasHighlightedRenderCache(diff, options) &&
+      this.getReadyRenderResult(diff, options) == null
+    );
+  }
+
+  // Returns the pool when there's a valid worker AND we should use it
+  private getHighlightWorkerManager(
+    diff: FileDiffMetadata
+  ): WorkerPoolManager | undefined {
+    const { editSessionActive, workerManager } = this;
+    return !editSessionActive &&
+      workerManager?.isWorkingPool() === true &&
+      !workerManager.shouldHighlightOnMainThread(diff)
+      ? workerManager
+      : undefined;
+  }
+
+  private cacheHighlightResult(
+    diff: FileDiffMetadata,
+    renderResult: RenderDiffResult
+  ): void {
+    const { editSessionActive, workerManager } = this;
+    if (!editSessionActive && workerManager?.isWorkingPool() === true) {
+      workerManager.setDiffResultCache(diff.cacheKey, renderResult);
+    }
+  }
+
+  private getLocalHighlightTheme(): RenderDiffOptions['theme'] {
+    return (
+      this.workerManager?.getDiffRenderOptions().theme ??
+      this.options.theme ??
+      DEFAULT_THEMES
+    );
+  }
+
+  // The length this renderer cuts long lines at: the highlighter's line limit.
+  // Infinity when nothing is cut: the limit is off, or the item is being
+  // edited and every line shows whole.
+  public getLineCutLength(options: BaseCodeOptions = this.options): number {
+    if (this.editSessionActive) {
+      return Infinity;
+    }
+    const { tokenizeMaxLineLength = 1000 } =
+      this.getEffectiveCodeOptions(options);
+    return tokenizeMaxLineLength > 0 ? tokenizeMaxLineLength : Infinity;
+  }
+
+  public getEffectiveCodeOptions(
+    options: BaseCodeOptions = this.options
+  ): Pick<BaseCodeOptions, 'theme' | 'tokenizeMaxLineLength'> {
+    const poolOptions = this.workerManager?.getDiffRenderOptions();
+    return {
+      theme: poolOptions?.theme ?? this.options.theme ?? DEFAULT_THEMES,
+      tokenizeMaxLineLength:
+        poolOptions?.tokenizeMaxLineLength ?? options.tokenizeMaxLineLength,
+    };
   }
 
   private getRenderOptions(diff: FileDiffMetadata): GetRenderOptionsReturn {
     const options: RenderDiffOptions = (() => {
-      if (this.workerManager?.isWorkingPool() === true) {
-        return this.workerManager.getDiffRenderOptions();
+      if (this.workerManager != null) {
+        const poolOptions = this.workerManager.getDiffRenderOptions();
+        // Active edit sessions require `useTokenTransformer: true`
+        if (
+          this.editSessionActive &&
+          poolOptions.useTokenTransformer !== true
+        ) {
+          return { ...poolOptions, useTokenTransformer: true };
+        }
+        return poolOptions;
       }
       const { theme, tokenizeMaxLineLength, lineDiffType, maxLineDiffLength } =
         this.getOptionsWithDefaults();
       return {
         theme,
-        useTokenTransformer: shouldUseTokenTransformer(this.options),
+        useTokenTransformer:
+          this.editSessionActive || this.options.useTokenTransformer === true,
         tokenizeMaxLineLength,
         lineDiffType,
+        preferredDiffLib: this.options.parseDiffOptions?.preferredDiffLib,
         maxLineDiffLength,
       };
     })();
@@ -456,23 +1002,131 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     return { options, forceHighlight: false };
   }
 
-  public renderDiff(
-    diff: FileDiffMetadata | undefined = this.renderCache?.diff,
-    renderRange: RenderRange = DEFAULT_RENDER_RANGE
-  ): HunksRenderResult | undefined {
-    if (diff == null) {
+  /**
+   * Returns the diff that the next synchronous render can commit without
+   * changing the renderer's current diff or render cache. Components use this
+   * to prepare state that must match the following DOM render.
+   */
+  public getDiffForNextRender(diff: FileDiffMetadata): FileDiffMetadata {
+    const { options } = this.getRenderOptions(diff);
+    if (this.getReadyRenderResult(diff, options) != null) {
+      return diff;
+    }
+
+    if (this.renderCache == null) {
+      return diff;
+    }
+    if (areDiffTargetsEqual(this.renderCache.diff, diff)) {
+      return this.renderCache.diff;
+    }
+
+    const hasContent =
+      diff.additionLines.length > 0 || diff.deletionLines.length > 0;
+    const forcePlainText =
+      !hasContent ||
+      isDiffPlainText(diff) ||
+      isDiffMassive(diff, this.getTokenizeMaxLength());
+    return this.canRenderDiff(diff, options, forcePlainText)
+      ? diff
+      : this.renderCache.diff;
+  }
+
+  private canRenderDiff(
+    diff: FileDiffMetadata,
+    options: RenderDiffOptions,
+    forcePlainText: boolean
+  ): boolean {
+    const { renderCache } = this;
+    if (renderCache == null || areDiffTargetsEqual(renderCache.diff, diff)) {
+      return true;
+    }
+    if (forcePlainText) {
+      return (
+        (renderCache.result == null && renderCache.hydrated !== true) ||
+        (this.workerManager?.isWorkingPool() === true &&
+          !this.workerManager.shouldHighlightOnMainThread(diff)) ||
+        getHighlighterIfLoaded({ theme: options.theme }) != null
+      );
+    }
+    // Hydration has highlighted DOM without a local AST. It is still active
+    // rendered content and must remain visible while a non-plain replacement
+    // is prepared.
+    if (renderCache.result == null && renderCache.hydrated !== true) {
+      return true;
+    }
+
+    if (this.getHighlightWorkerManager(diff) != null) {
+      return !renderCache.highlighted;
+    }
+
+    return getHighlighterIfLoaded({ theme: options.theme }) != null;
+  }
+
+  // Renders what a collapsed diff shows: its header and the theme's styles.
+  // None of the diff's lines are on screen, so no rows are built and nothing
+  // is highlighted. Returns undefined until the theme has loaded, and asks for
+  // another render once it has.
+  public renderCollapsed(
+    diff: FileDiffMetadata
+  ): CollapsedDiffRenderResult | undefined {
+    this.localHighlight?.cancel();
+    this.workerManager?.cancelLocalThemeRender(this);
+    this.diff = diff;
+    // Two kinds of cached state do not outlast a collapse. Rows of another
+    // diff are only kept while they are on screen, waiting for this diff's
+    // highlight. Hydrated content exists only as prerendered DOM, which
+    // collapsing removes.
+    const { renderCache } = this;
+    if (
+      renderCache != null &&
+      (!areDiffTargetsEqual(renderCache.diff, diff) ||
+        (renderCache.hydrated === true && renderCache.result == null))
+    ) {
+      this.clearRenderCache();
+    }
+    const theme = this.getLocalHighlightTheme();
+    const highlighter = getHighlighterIfLoaded({ theme });
+    if (highlighter == null) {
+      void this.initializeHighlighter(['text'])
+        .then(() => this.onRenderUpdate?.())
+        .catch((error: unknown) => {
+          if (!(error instanceof HighlighterDisposedError)) {
+            this.onHighlightError(error);
+          }
+        });
       return undefined;
     }
-    const { expandUnchanged = false, collapsedContextThreshold } =
+    const { disableFileHeader = false } = this.options;
+    return {
+      headerElement: disableFileHeader ? undefined : this.renderHeader(diff),
+      themeStyles: getHighlighterThemeStyles({ theme, highlighter }),
+      baseThemeType:
+        typeof theme === 'string'
+          ? highlighter.getTheme(theme).type
+          : undefined,
+    };
+  }
+
+  public renderDiff(
+    diff: FileDiffMetadata | undefined = this.diff,
+    renderRange: RenderRange = DEFAULT_RENDER_RANGE
+  ): HunksRenderResult | undefined {
+    this.diff = diff;
+    if (diff == null) {
+      this.pendingHighlightResult = undefined;
+      return undefined;
+    }
+    const { expandUnchanged, collapsedContextThreshold } =
       this.getOptionsWithDefaults();
     let { options, forceHighlight } = this.getRenderOptions(diff);
-    const cache = this.getMatchingWorkerResultCache(diff, options);
-    if (cache != null && !this.hasHighlightedRenderCache(diff, options)) {
+    const readyResult = this.getReadyRenderResult(diff, options);
+    this.pendingHighlightResult = undefined;
+    if (readyResult != null) {
       this.renderCache = {
+        ...readyResult,
         diff,
-        highlighted: true,
         renderRange: undefined,
-        ...cache,
+        lines: this.lineSnapshot(diff),
       };
       forceHighlight = false;
     }
@@ -489,16 +1143,28 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
       !hasContent ||
       isDiffPlainText(diff) ||
       isDiffMassive(diff, this.getTokenizeMaxLength());
+    const canRenderDiff = this.canRenderDiff(diff, options, forcePlainText);
     const newContent = !areDiffTargetsEqual(diff, this.renderCache.diff);
     const newRenderRange = !areRenderRangesEqual(
       this.renderCache.renderRange,
       renderRange
     );
-    if (this.workerManager?.isWorkingPool() === true) {
+    const workerManager = this.getHighlightWorkerManager(diff);
+    if (workerManager != null) {
+      // Hydration has highlighted DOM but no local AST. Keep that DOM until
+      // its corresponding worker result is ready.
+      const preserveHydratedContent =
+        this.renderCache.result == null &&
+        this.renderCache.highlighted &&
+        !forcePlainText &&
+        !newContent &&
+        isDefaultRenderRange(renderRange);
       if (
-        forcePlainText ||
-        this.renderCache.result == null ||
-        (!this.renderCache.highlighted && (newContent || newRenderRange))
+        canRenderDiff &&
+        !preserveHydratedContent &&
+        (forcePlainText ||
+          this.renderCache.result == null ||
+          (!this.renderCache.highlighted && (newContent || newRenderRange)))
       ) {
         this.renderCache.diff = diff;
         this.renderCache.options = options;
@@ -509,7 +1175,7 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
           newRenderRange ||
           forceHighlight
         ) {
-          this.renderCache.result = this.workerManager.getPlainDiffAST(
+          const windowResult = workerManager.getPlainDiffAST(
             diff,
             renderRange.startingLine,
             renderRange.totalLines,
@@ -522,6 +1188,23 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
                 : this.expandedHunks,
             collapsedContextThreshold
           );
+          if (windowResult == null) {
+            this.waitForLocalTheme();
+          }
+          // A plain result for the same diff keeps its rows as the window
+          // moves, so rows that stay on screen stay the same objects.
+          const { result: currentResult } = this.renderCache;
+          const nextResult =
+            currentResult != null &&
+            windowResult != null &&
+            !newContent &&
+            !forceHighlight
+              ? addPlainRows(currentResult, windowResult)
+              : windowResult;
+          if (nextResult !== currentResult) {
+            this.renderCache.lines = this.lineSnapshot(diff);
+          }
+          this.renderCache.result = nextResult;
         }
         this.renderCache.renderRange = renderRange;
       }
@@ -532,32 +1215,32 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
         hasContent &&
         (!this.renderCache.highlighted || forceHighlight)
       ) {
-        this.workerManager.highlightDiffAST(this, diff);
+        workerManager.highlightDiffAST(this, diff);
       }
     } else {
-      this.computedLang = diff.lang ?? getFiletypeFromFileName(diff.name);
+      this.computedLangs = getDiffLanguages(diff);
+      const highlighter = getHighlighterIfLoaded();
       const hasThemes =
-        this.highlighter != null && areThemesAttached(options.theme);
+        highlighter != null && areThemesAttached(options.theme, highlighter);
       const hasLangs =
-        this.highlighter != null && areLanguagesAttached(this.computedLang);
+        highlighter != null &&
+        areLanguagesAttached(this.computedLangs, highlighter);
       const canHighlight = !forcePlainText && hasLangs;
+      const lazyLineAST = Number.isFinite(renderRange.totalLines);
 
-      // If we have any semblance of a highlighter with the correct theme(s)
-      // attached, we can kick off some form of rendering.  If we don't have
-      // the correct language, then we can render plain text and after kick off
-      // an async job to get the highlighted AST
       if (
-        this.highlighter != null &&
+        canRenderDiff &&
+        highlighter != null &&
         hasThemes &&
         (forceHighlight ||
-          forcePlainText ||
           (!this.renderCache.highlighted && canHighlight) ||
           this.renderCache.result == null)
       ) {
         const { result, options } = this.renderDiffWithHighlighter(
           diff,
-          this.highlighter,
-          forcePlainText || !hasLangs
+          highlighter,
+          forcePlainText || !hasLangs,
+          lazyLineAST
         );
         this.renderCache = {
           diff,
@@ -565,38 +1248,73 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
           highlighted: canHighlight,
           result,
           renderRange: undefined,
+          lines: this.lineSnapshot(diff),
         };
+        if (canHighlight) {
+          this.cacheHighlightResult(diff, { result, options });
+        }
       }
 
-      // If we get in here it means we'll have to kick off an async highlight
-      // process which will involve initializing the highlighter with new themes
-      // and languages
-      if (!hasThemes || (!forcePlainText && !hasLangs)) {
-        void this.asyncHighlight(diff).then(({ result, options }) => {
-          // In this case we need to force a re-render, so we can do that by
-          // reaching into renderCache
-          if (this.renderCache != null) {
-            this.renderCache.highlighted = false;
-          }
-          this.onHighlightSuccess(diff, result, options, !forcePlainText);
-        });
+      if (hasThemes && (forcePlainText || hasLangs)) {
+        this.localHighlight?.cancel();
+      } else if (this.localHighlight?.handlesRender(hasThemes) !== true) {
+        // A blank view can show plain text as soon as the theme is ready.
+        // Hydrated syntax and editor rows keep their usual highlight request.
+        if (
+          this.renderCache.result == null &&
+          !this.renderCache.highlighted &&
+          !this.editSessionActive &&
+          this.waitForLocalTheme(
+            forcePlainText || hasLangs ? [] : this.computedLangs
+          )
+        ) {
+          return undefined;
+        }
+        void this.asyncHighlight(diff, lazyLineAST)
+          .then(({ result, options }) => {
+            if (!forcePlainText) {
+              this.cacheHighlightResult(diff, { result, options });
+            }
+            this.applyHighlightResult(diff, result, options, !forcePlainText);
+          })
+          .catch((error: unknown) => {
+            if (!(error instanceof HighlighterDisposedError)) {
+              this.onHighlightError(error);
+            }
+          });
       }
     }
-    return this.renderCache.result != null
-      ? this.processDiffResult(
-          this.renderCache.diff,
-          renderRange,
-          this.renderCache.result
-        )
-      : undefined;
+    if (this.renderCache.result != null) {
+      this.workerManager?.cancelLocalThemeRender(this);
+      return this.layoutResult(
+        this.renderCache.diff,
+        renderRange,
+        this.renderCache.result,
+        this.renderCache.lines
+      );
+    }
+    // An attached editor always gets rows: from its tokens and plain text
+    // until a highlight result exists, which then replaces them.
+    if (!this.editSessionActive) {
+      return undefined;
+    }
+    const { result } = this.editSessionRows(this.requireSession());
+    return this.layoutResult(this.renderCache.diff, renderRange, result, {
+      ids: [],
+      texts: [],
+    });
   }
 
   public async asyncRender(
     diff: FileDiffMetadata,
     renderRange: RenderRange = DEFAULT_RENDER_RANGE
   ): Promise<HunksRenderResult> {
-    const { result } = await this.asyncHighlight(diff);
-    return this.processDiffResult(diff, renderRange, result);
+    this.diff = diff;
+    const { result } = await this.asyncHighlight(
+      diff,
+      Number.isFinite(renderRange.totalLines)
+    );
+    return this.layoutResult(diff, renderRange, result);
   }
 
   protected createPreElement(
@@ -619,39 +1337,43 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
   }
 
   private async asyncHighlight(
-    diff: FileDiffMetadata
+    diff: FileDiffMetadata,
+    lazyLineAST = false
   ): Promise<RenderDiffResult> {
     const forcePlainText = isDiffMassive(diff, this.getTokenizeMaxLength());
-    this.computedLang = forcePlainText
-      ? 'text'
-      : (diff.lang ?? getFiletypeFromFileName(diff.name));
+    this.computedLangs = forcePlainText ? ['text'] : getDiffLanguages(diff);
+    let highlighter = getHighlighterIfLoaded();
     const hasThemes =
-      this.highlighter != null &&
-      areThemesAttached(this.options.theme ?? DEFAULT_THEMES);
+      highlighter != null &&
+      areThemesAttached(this.getLocalHighlightTheme(), highlighter);
     const hasLangs =
       forcePlainText ||
-      (this.highlighter != null && areLanguagesAttached(this.computedLang));
+      (highlighter != null &&
+        areLanguagesAttached(this.computedLangs, highlighter));
     // If we don't have the required langs or themes, then we need to
     // initialize the highlighter to load the appropriate languages and themes
-    if (this.highlighter == null || !hasThemes || !hasLangs) {
-      this.highlighter = await this.initializeHighlighter();
+    if (highlighter == null || !hasThemes || !hasLangs) {
+      highlighter = await this.initializeHighlighter();
     }
     return this.renderDiffWithHighlighter(
       diff,
-      this.highlighter,
-      forcePlainText
+      highlighter,
+      forcePlainText,
+      lazyLineAST
     );
   }
 
   private renderDiffWithHighlighter(
     diff: FileDiffMetadata,
     highlighter: DiffsHighlighter,
-    forcePlainText = false
+    forcePlainText = false,
+    lazyLineAST = false
   ): RenderDiffResult {
     const { options } = this.getRenderOptions(diff);
     const { collapsedContextThreshold } = this.getOptionsWithDefaults();
     const result = renderDiffWithHighlighter(diff, highlighter, options, {
       forcePlainText,
+      lazyLineAST,
       expandedHunks: forcePlainText ? true : undefined,
       collapsedContextThreshold,
     });
@@ -664,39 +1386,86 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     options: RenderDiffOptions,
     highlighted = true
   ): void {
-    // NOTE(amadeus): This is a bad assumption, and I should figure out
-    // something better... If renderCache was blown away, we can assume we've
-    // run cleanUp()
-    if (this.renderCache == null) {
+    if (this.editSessionActive) {
+      return;
+    }
+    this.applyHighlightResult(diff, result, options, highlighted);
+  }
+
+  private applyHighlightResult(
+    diff: FileDiffMetadata,
+    result: ThemedDiffResult,
+    options: RenderDiffOptions,
+    highlighted = true
+  ): void {
+    const { diff: currentDiff, renderCache } = this;
+    if (
+      currentDiff == null ||
+      renderCache == null ||
+      !areDiffTargetsEqual(currentDiff, diff) ||
+      !areDiffRenderOptionsEqual(
+        options,
+        this.getRenderOptions(currentDiff).options
+      )
+    ) {
       return;
     }
 
-    const triggerRenderUpdate =
-      !this.renderCache.highlighted ||
-      !areDiffRenderOptionsEqual(this.renderCache.options, options) ||
-      !areDiffTargetsEqual(this.renderCache.diff, diff);
+    const triggerRender =
+      renderCache.result == null ||
+      !renderCache.highlighted ||
+      !areDiffRenderOptionsEqual(renderCache.options, options) ||
+      !areDiffTargetsEqual(renderCache.diff, currentDiff);
+    if (!triggerRender) {
+      return;
+    }
 
-    this.renderCache = {
-      diff,
+    this.pendingHighlightResult = {
+      diff: currentDiff,
       options,
       highlighted,
       result,
-      renderRange: undefined,
     };
-    if (triggerRenderUpdate) {
-      this.onRenderUpdate?.();
-    }
+    this.onRenderUpdate?.();
   }
 
   private getMatchingWorkerResultCache(
     diff: FileDiffMetadata,
     options: RenderDiffOptions
   ): RenderDiffResult | undefined {
+    if (this.editSessionActive) {
+      return undefined;
+    }
     const cache = this.workerManager?.getDiffResultCache(diff);
     if (cache == null || !areDiffRenderOptionsEqual(options, cache.options)) {
       return undefined;
     }
     return cache;
+  }
+
+  // Returns completed background work that can replace the rendered AST on
+  // the next render. Reading it does not promote or discard pending work.
+  private getReadyRenderResult(
+    diff: FileDiffMetadata,
+    options: RenderDiffOptions
+  ): PendingHighlightResult | undefined {
+    const { pendingHighlightResult } = this;
+    if (
+      pendingHighlightResult != null &&
+      areDiffTargetsEqual(pendingHighlightResult.diff, diff) &&
+      areDiffRenderOptionsEqual(pendingHighlightResult.options, options)
+    ) {
+      return pendingHighlightResult;
+    }
+
+    const workerCache = this.getMatchingWorkerResultCache(diff, options);
+    // Return nothing when the worker has not finished, or when this diff is
+    // already rendered with matching highlighted markup. In both cases the
+    // current render cache should remain unchanged.
+    if (workerCache == null || this.hasHighlightedRenderCache(diff, options)) {
+      return undefined;
+    }
+    return { diff, highlighted: true, ...workerCache };
   }
 
   private hasHighlightedRenderCache(
@@ -716,545 +1485,214 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     console.error(error);
   }
 
+  public onLocalFallback(): void {
+    this.onRenderUpdate?.();
+  }
+
   private getTokenizeMaxLength(): number {
     return this.options.tokenizeMaxLength ?? DEFAULT_TOKENIZE_MAX_LENGTH;
   }
 
-  private processDiffResult(
-    fileDiff: FileDiffMetadata,
-    renderRange: RenderRange,
-    { code, themeStyles, baseThemeType }: ThemedDiffResult
-  ): HunksRenderResult {
+  // The layout with this renderer's current options applied, created on
+  // first use. Every reader of the layout goes through here so a change of
+  // options reaches it before anything is read off its last walk.
+  private layoutWithOptions(diff: FileDiffMetadata): DiffLayout<LAnnotation> {
     const {
       diffStyle,
-      disableFileHeader,
       expandUnchanged,
       expansionLineCount,
       collapsedContextThreshold,
       hunkSeparators,
     } = this.getOptionsWithDefaults();
-
-    this.diff = fileDiff;
-    const unified = diffStyle === 'unified';
-
-    let additionsContentAST: ElementContent[] | undefined = [];
-    let deletionsContentAST: ElementContent[] | undefined = [];
-    let unifiedContentAST: ElementContent[] | undefined = [];
-
-    const hunkData: HunkData[] = [];
-    const { additionLines, deletionLines } = code;
-    const context: ProcessContext = {
-      rowCount: 0,
-      hunkSeparators,
-      additionsContentAST,
-      deletionsContentAST,
-      unifiedContentAST,
-      unifiedGutterAST: createGutterWrapper(),
-      deletionsGutterAST: createGutterWrapper(),
-      additionsGutterAST: createGutterWrapper(),
-      expansionLineCount,
-      hunkData,
-      incrementRowCount(count = 1) {
-        context.rowCount += count;
-      },
-      pushToGutter(type: CodeColumnType, element: HASTElement) {
-        switch (type) {
-          case 'unified': {
-            context.unifiedGutterAST.children.push(element);
-            break;
-          }
-          case 'deletions': {
-            context.deletionsGutterAST.children.push(element);
-            break;
-          }
-          case 'additions': {
-            context.additionsGutterAST.children.push(element);
-            break;
-          }
-        }
-      },
-    };
-    const trailingRangeSize = calculateTrailingRangeSize(fileDiff);
-    const pendingSplitContext: PendingSplitContext = {
-      size: 0,
-      side: undefined,
-      increment() {
-        this.size += 1;
-      },
-      flush() {
-        if (diffStyle === 'unified') {
-          return;
-        }
-        if (this.size <= 0 || this.side == null) {
-          this.side = undefined;
-          this.size = 0;
-          return;
-        }
-        if (this.side === 'additions') {
-          context.pushToGutter(
-            'additions',
-            createGutterGap(undefined, 'buffer', this.size)
-          );
-          additionsContentAST?.push(createEmptyRowBuffer(this.size));
-        } else {
-          context.pushToGutter(
-            'deletions',
-            createGutterGap(undefined, 'buffer', this.size)
-          );
-          deletionsContentAST?.push(createEmptyRowBuffer(this.size));
-        }
-        this.size = 0;
-        this.side = undefined;
-      },
-    };
-
-    const pushGutterLineNumber = (
-      type: CodeColumnType,
-      lineType: LineTypes | 'buffer' | 'separator' | 'annotation',
-      lineNumber: number,
-      lineIndex: string,
-      gutterProperties: Properties | undefined
-    ) => {
-      context.pushToGutter(
-        type,
-        createGutterItem(lineType, lineNumber, lineIndex, gutterProperties)
-      );
-    };
-
-    function pushSeparators(props: PushSeparatorProps) {
-      pendingSplitContext.flush();
-      if (diffStyle === 'unified') {
-        pushSeparator('unified', props, context);
-      } else {
-        pushSeparator('deletions', props, context);
-        pushSeparator('additions', props, context);
-      }
-    }
-
-    iterateOverDiff({
-      diff: fileDiff,
+    const { lineDiffType, maxLineDiffLength, preferredDiffLib } =
+      this.getRenderOptions(diff).options;
+    const layoutOptions: DiffLayoutOptions = {
       diffStyle,
-      startingLine: renderRange.startingLine,
-      totalLines: renderRange.totalLines,
-      expandedHunks: expandUnchanged ? true : this.expandedHunks,
+      expandUnchanged,
+      expansionLineCount,
       collapsedContextThreshold,
-      callback: ({
-        hunkIndex,
-        hunk,
-        collapsedBefore,
-        collapsedAfter,
-        additionLine,
-        deletionLine,
-        type,
-      }) => {
-        const splitLineIndex =
-          deletionLine != null
-            ? deletionLine.splitLineIndex
-            : additionLine.splitLineIndex;
-        const unifiedLineIndex =
-          additionLine != null
-            ? additionLine.unifiedLineIndex
-            : deletionLine.unifiedLineIndex;
+      hunkSeparators,
+      lineDiffType,
+      maxLineDiffLength,
+      preferredDiffLib,
+      canHydrateContext: canHydrateCollapsedContext(
+        diff,
+        this.options.loadDiffFiles != null
+      ),
+    };
+    const layout = (this.layout ??= new DiffLayout(
+      layoutOptions,
+      this.lineCuts
+    ));
+    layout.setOptions(layoutOptions);
+    return layout;
+  }
 
-        if (diffStyle === 'split' && type !== 'change') {
-          pendingSplitContext.flush();
-        }
-
-        if (collapsedBefore > 0) {
-          pushSeparators({
-            hunkIndex,
-            collapsedLines: collapsedBefore,
-            rangeSize: Math.max(hunk?.collapsedBefore ?? 0, 0),
-            hunkSpecs: hunk?.hunkSpecs,
-            isFirstHunk: hunkIndex === 0,
-            isLastHunk: false,
-            isExpandable: !fileDiff.isPartial,
-          });
-        }
-
-        const lineIndex =
-          diffStyle === 'unified' ? unifiedLineIndex : splitLineIndex;
-        const renderedLineContext: RenderedLineContext = {
-          type,
-          hunkIndex,
-          lineIndex,
-          unifiedLineIndex,
-          splitLineIndex,
-          deletionLine,
-          additionLine,
-        };
-
-        if (diffStyle === 'unified') {
-          const injectedRows =
-            this.getUnifiedInjectedRowsForLine?.(renderedLineContext);
-          if (injectedRows?.before != null) {
-            pushUnifiedInjectedRows(injectedRows.before, context);
-          }
-          let deletionLineContent =
-            deletionLine != null
-              ? deletionLines[deletionLine.lineIndex]
-              : undefined;
-          let additionLineContent =
-            additionLine != null
-              ? additionLines[additionLine.lineIndex]
-              : undefined;
-          if (deletionLineContent == null && additionLineContent == null) {
-            const errorMessage =
-              'DiffHunksRenderer.processDiffResult: deletionLine and additionLine are null, something is wrong';
-            console.error(errorMessage, { file: fileDiff.name });
-            throw new Error(errorMessage);
-          }
-          const lineType =
-            type === 'change'
-              ? additionLine != null
-                ? 'change-addition'
-                : 'change-deletion'
-              : type;
-          const lineDecoration = this.getUnifiedLineDecoration({
-            // NOTE: This function gets extended so don't remove
-            // these extra props
-            type,
-            lineType,
-            additionLineIndex: additionLine?.lineIndex,
-            deletionLineIndex: deletionLine?.lineIndex,
-          });
-          pushGutterLineNumber(
-            'unified',
-            lineDecoration.gutterLineType,
-            additionLine != null
-              ? additionLine.lineNumber
-              : deletionLine.lineNumber,
-            `${unifiedLineIndex},${splitLineIndex}`,
-            lineDecoration.gutterProperties
-          );
-          if (additionLineContent != null) {
-            additionLineContent = withContentProperties(
-              additionLineContent,
-              lineDecoration.contentProperties
-            );
-          } else if (deletionLineContent != null) {
-            deletionLineContent = withContentProperties(
-              deletionLineContent,
-              lineDecoration.contentProperties
-            );
-          }
-          pushLineWithAnnotation({
-            diffStyle: 'unified',
-            type: type,
-            deletionLine: deletionLineContent,
-            additionLine: additionLineContent,
-            unifiedSpan: this.getAnnotations(
-              'unified',
-              deletionLine?.lineNumber,
-              additionLine?.lineNumber,
-              hunkIndex,
-              lineIndex
-            ),
-            createAnnotationElement: (span) =>
-              this.createAnnotationElement(span),
-            context,
-          });
-          if (injectedRows?.after != null) {
-            pushUnifiedInjectedRows(injectedRows.after, context);
-          }
-        } else {
-          const injectedRows =
-            this.getSplitInjectedRowsForLine?.(renderedLineContext);
-          if (injectedRows?.before != null) {
-            pushSplitInjectedRows(
-              injectedRows.before,
-              context,
-              pendingSplitContext
-            );
-          }
-
-          let deletionLineContent =
-            deletionLine != null
-              ? deletionLines[deletionLine.lineIndex]
-              : undefined;
-          let additionLineContent =
-            additionLine != null
-              ? additionLines[additionLine.lineIndex]
-              : undefined;
-          const deletionLineDecoration = this.getSplitLineDecoration({
-            side: 'deletions',
-            type,
-            lineIndex: deletionLine?.lineIndex,
-          });
-          const additionLineDecoration = this.getSplitLineDecoration({
-            side: 'additions',
-            type,
-            lineIndex: additionLine?.lineIndex,
-          });
-
-          if (deletionLineContent == null && additionLineContent == null) {
-            const errorMessage =
-              'DiffHunksRenderer.processDiffResult: deletionLine and additionLine are null, something is wrong';
-            console.error(errorMessage, { file: fileDiff.name });
-            throw new Error(errorMessage);
-          }
-
-          const missingSide = (() => {
-            if (type === 'change') {
-              if (additionLineContent == null) {
-                return 'additions';
-              } else if (deletionLineContent == null) {
-                return 'deletions';
-              }
-            }
-            return undefined;
-          })();
-          if (missingSide != null) {
-            if (
-              pendingSplitContext.side != null &&
-              pendingSplitContext.side !== missingSide
-            ) {
-              // NOTE(amadeus): If we see this error, we might need to bring back: flushSplitSpan();
-              throw new Error(
-                'DiffHunksRenderer.processDiffResult: iterateOverDiff, invalid pending splits'
-              );
-            }
-            pendingSplitContext.side = missingSide;
-            pendingSplitContext.increment();
-          }
-
-          const annotationSpans = this.getAnnotations(
-            'split',
-            deletionLine?.lineNumber,
-            additionLine?.lineNumber,
-            hunkIndex,
-            lineIndex
-          );
-          if (annotationSpans != null && pendingSplitContext.size > 0) {
-            pendingSplitContext.flush();
-          }
-
-          if (deletionLine != null) {
-            const deletionLineDecorated = withContentProperties(
-              deletionLineContent,
-              deletionLineDecoration.contentProperties
-            );
-            pushGutterLineNumber(
-              'deletions',
-              deletionLineDecoration.gutterLineType,
-              deletionLine.lineNumber,
-              `${deletionLine.unifiedLineIndex},${splitLineIndex}`,
-              deletionLineDecoration.gutterProperties
-            );
-            if (deletionLineDecorated != null) {
-              deletionLineContent = deletionLineDecorated;
-            }
-          }
-          if (additionLine != null) {
-            const additionLineDecorated = withContentProperties(
-              additionLineContent,
-              additionLineDecoration.contentProperties
-            );
-            pushGutterLineNumber(
-              'additions',
-              additionLineDecoration.gutterLineType,
-              additionLine.lineNumber,
-              `${additionLine.unifiedLineIndex},${splitLineIndex}`,
-              additionLineDecoration.gutterProperties
-            );
-            if (additionLineDecorated != null) {
-              additionLineContent = additionLineDecorated;
-            }
-          }
-          pushLineWithAnnotation({
-            diffStyle: 'split',
-            type: type,
-            additionLine: additionLineContent,
-            deletionLine: deletionLineContent,
-            ...annotationSpans,
-            createAnnotationElement: (span) =>
-              this.createAnnotationElement(span),
-            context,
-          });
-          if (injectedRows?.after != null) {
-            pushSplitInjectedRows(
-              injectedRows.after,
-              context,
-              pendingSplitContext
-            );
-          }
-        }
-
-        const isFinalSplitHunkRow =
-          diffStyle === 'split' &&
-          hunk != null &&
-          splitLineIndex === hunk.splitLineStart + hunk.splitLineCount - 1;
-        const splitNoEOFCRDeletion = isFinalSplitHunkRow
-          ? hunk.noEOFCRDeletions
-          : false;
-        const splitNoEOFCRAddition = isFinalSplitHunkRow
-          ? hunk.noEOFCRAdditions
-          : false;
-        const noEOFCRDeletion =
-          (deletionLine?.noEOFCR ?? false) || splitNoEOFCRDeletion;
-        const noEOFCRAddition =
-          (additionLine?.noEOFCR ?? false) || splitNoEOFCRAddition;
-        if (noEOFCRAddition || noEOFCRDeletion) {
-          if (diffStyle === 'split') {
-            pendingSplitContext.flush();
-          }
-          if (noEOFCRDeletion) {
-            const noEOFType =
-              type === 'context' || type === 'context-expanded'
-                ? type
-                : 'change-deletion';
-            if (diffStyle === 'unified') {
-              context.unifiedContentAST.push(createNoNewlineElement(noEOFType));
-              context.pushToGutter(
-                'unified',
-                createGutterGap(noEOFType, 'metadata', 1)
-              );
-            } else {
-              context.deletionsContentAST.push(
-                createNoNewlineElement(noEOFType)
-              );
-              context.pushToGutter(
-                'deletions',
-                createGutterGap(noEOFType, 'metadata', 1)
-              );
-              if (!noEOFCRAddition) {
-                context.pushToGutter(
-                  'additions',
-                  createGutterGap(undefined, 'buffer', 1)
-                );
-                context.additionsContentAST.push(createEmptyRowBuffer(1));
-              }
-            }
-          }
-          if (noEOFCRAddition) {
-            const noEOFType =
-              type === 'context' || type === 'context-expanded'
-                ? type
-                : 'change-addition';
-            if (diffStyle === 'unified') {
-              context.unifiedContentAST.push(createNoNewlineElement(noEOFType));
-              context.pushToGutter(
-                'unified',
-                createGutterGap(noEOFType, 'metadata', 1)
-              );
-            } else {
-              context.additionsContentAST.push(
-                createNoNewlineElement(noEOFType)
-              );
-              context.pushToGutter(
-                'additions',
-                createGutterGap(noEOFType, 'metadata', 1)
-              );
-              if (!noEOFCRDeletion) {
-                context.pushToGutter(
-                  'deletions',
-                  createGutterGap(undefined, 'buffer', 1)
-                );
-                context.deletionsContentAST.push(createEmptyRowBuffer(1));
-              }
-            }
-          }
-          context.incrementRowCount(1);
-        }
-
-        if (collapsedAfter > 0 && hunkSeparators !== 'simple') {
-          pushSeparators({
-            hunkIndex: type === 'context-expanded' ? hunkIndex : hunkIndex + 1,
-            collapsedLines: collapsedAfter,
-            rangeSize: trailingRangeSize,
-            hunkSpecs: undefined,
-            isFirstHunk: false,
-            isLastHunk: true,
-            isExpandable: !fileDiff.isPartial,
-          });
-        }
-        context.incrementRowCount(1);
-      },
-    });
-
-    if (diffStyle === 'split') {
-      pendingSplitContext.flush();
+  /**
+   * The editor works in new-file lines, while a window is a range of rows
+   * (separators and old-side rows included). This is the range of new-file
+   * lines the window's rows show, so the editor can finish coloring exactly
+   * those lines before a render.
+   */
+  public editorRenderRange(
+    diff: FileDiffMetadata | undefined,
+    renderRange: RenderRange | undefined
+  ): RenderRange | undefined {
+    if (
+      renderRange == null ||
+      diff == null ||
+      isDefaultRenderRange(renderRange)
+    ) {
+      return renderRange;
     }
-
-    const totalLines = Math.max(
-      getTotalLineCountFromHunks(fileDiff.hunks),
-      fileDiff.additionLines.length ?? 0,
-      fileDiff.deletionLines.length ?? 0
+    // The model and the row source are what the coming render will lay out
+    // with; before the first render there is no row source yet, and the
+    // layout reads none of its rows for this.
+    const model =
+      this.model?.diff === diff
+        ? this.model
+        : (this.model = DiffModel.fromDiff(diff));
+    const rows =
+      this.rowSource?.source ??
+      new RowSource({
+        deletionRows: [],
+        additionRows: [],
+        additionLines: [],
+        lineIds: [],
+      });
+    const lines = this.layoutWithOptions(diff).newFileLines(
+      this.layoutInput(model, rows, renderRange)
     );
+    return lines == null
+      ? { ...renderRange, startingLine: 0, totalLines: 0 }
+      : {
+          ...renderRange,
+          startingLine: lines.first - 1,
+          totalLines: lines.last - lines.first + 1,
+        };
+  }
 
-    const hasBuffer =
-      renderRange.bufferBefore > 0 || renderRange.bufferAfter > 0;
-    // Determine which ASTs to include based on diff style and file type
-    const shouldIncludeAdditions = !unified && fileDiff.type !== 'deleted';
-    const shouldIncludeDeletions = !unified && fileDiff.type !== 'new';
-    const hasContent = context.rowCount > 0 || hasBuffer;
-
-    additionsContentAST =
-      shouldIncludeAdditions && hasContent ? additionsContentAST : undefined;
-    deletionsContentAST =
-      shouldIncludeDeletions && hasContent ? deletionsContentAST : undefined;
-    unifiedContentAST = unified && hasContent ? unifiedContentAST : undefined;
-
-    const preNode = this.createPreElement(
-      deletionsContentAST != null && additionsContentAST != null,
-      totalLines
-    );
-
+  // Everything the layout reads besides its options: the model, the row
+  // source, the window and the annotations, with this renderer as the host.
+  private layoutInput(
+    model: DiffModel,
+    rows: RowSource,
+    renderRange: RenderRange
+  ): DiffLayoutInput<LAnnotation> {
+    this.lineCuts.setLimit(this.getLineCutLength());
     return {
-      unifiedGutterAST:
-        unified && hasContent ? context.unifiedGutterAST.children : undefined,
-      unifiedContentAST,
-      deletionsGutterAST:
-        shouldIncludeDeletions && hasContent
-          ? context.deletionsGutterAST.children
-          : undefined,
-      deletionsContentAST,
-      additionsGutterAST:
-        shouldIncludeAdditions && hasContent
-          ? context.additionsGutterAST.children
-          : undefined,
-      additionsContentAST,
+      host: this,
+      model,
+      rows,
+      renderRange,
+      expandedHunks: this.expandedHunks,
+      deletionAnnotations: this.deletionAnnotations,
+      additionAnnotations: this.additionAnnotations,
+      annotationSlotName: this.annotationSlotName,
+      includeTrailingNewline: this.includesTrailingNewline(),
+      showNoNewlineMarkers: this.showsNoNewlineMarkers(),
+    };
+  }
+
+  // Places the rows of `diff` for `renderRange` from the highlight result's
+  // base rows, and packs them as the render result the components and SSR
+  // consume.
+  private layoutResult(
+    diff: FileDiffMetadata,
+    renderRange: RenderRange,
+    result: ThemedDiffResult,
+    lines?: HighlightedLines
+  ): HunksRenderResult {
+    const { themeStyles, baseThemeType } = result;
+    const { disableFileHeader } = this.getOptionsWithDefaults();
+    const layout = this.layoutWithOptions(diff);
+    const model =
+      this.model?.diff === diff
+        ? this.model
+        : (this.model = DiffModel.fromDiff(diff));
+    const previousResult = this.rowSource?.result;
+    const rows = this.getRowSource(result, model, lines);
+    const { columns, patched, hunkData, rowCount, totalLines } = layout.layout(
+      this.layoutInput(model, rows, renderRange)
+    );
+    return {
+      fileDiff: diff,
+      columns,
+      allRowsChanged: previousResult !== result,
+      patched,
       hunkData,
-      preNode,
+      preNode: this.createPreElement(
+        columns.deletions != null && columns.additions != null,
+        totalLines
+      ),
       themeStyles,
       baseThemeType,
-      headerElement: !disableFileHeader
-        ? this.renderHeader(this.diff)
-        : undefined,
+      headerElement: !disableFileHeader ? this.renderHeader(diff) : undefined,
       totalLines,
-      rowCount: context.rowCount,
+      rowCount,
       bufferBefore: renderRange.bufferBefore,
       bufferAfter: renderRange.bufferAfter,
-      // FIXME
-      css: '',
     };
+  }
+
+  // The lines a highlight result of `diff` was made from, when `diff` is being
+  // edited: the ids let rows follow their lines, the texts say what each row
+  // shows. A diff that is not being edited binds rows by index instead.
+  private lineSnapshot(diff: FileDiffMetadata): HighlightedLines | undefined {
+    const { model } = this;
+    if (model == null || model.diff !== diff || !model.live) {
+      return undefined;
+    }
+    return { ids: model.lineIds(), texts: diff.additionLines.slice() };
+  }
+
+  // The row source for a highlight result, kept while that result is the one
+  // rendered so its memoized rows survive across renders. While editing, the
+  // row source keeps the editor's tokens, so a new result rebinds its rows
+  // instead of replacing it.
+  private getRowSource(
+    result: ThemedDiffResult,
+    model: DiffModel,
+    lines: HighlightedLines | undefined
+  ): RowSource {
+    const { rowSource } = this;
+    if (rowSource != null && rowSource.result === result) {
+      return rowSource.source;
+    }
+    if (model.live && lines == null) {
+      throw new Error(
+        'DiffHunksRenderer: a highlight result for an edited diff has no line snapshot'
+      );
+    }
+    const highlightRows = {
+      deletionRows: result.code.deletionLines,
+      additionRows: result.code.additionLines,
+      additionLines: lines?.texts ?? model.diff.additionLines,
+      lineIds: lines?.ids,
+    };
+    if (rowSource != null && model.live && rowSource.model === model) {
+      rowSource.source.setHighlightRows(highlightRows);
+      this.layout?.invalidateLines();
+      rowSource.result = result;
+      return rowSource.source;
+    }
+    const source = new RowSource(highlightRows);
+    this.rowSource = { result, source, model };
+    return source;
   }
 
   public renderCodeAST(
     type: 'unified' | 'deletions' | 'additions',
     result: HunksRenderResult
   ): ElementContent[] | undefined {
-    const gutterAST =
-      type === 'unified'
-        ? result.unifiedGutterAST
-        : type === 'deletions'
-          ? result.deletionsGutterAST
-          : result.additionsGutterAST;
-
-    const contentAST =
-      type === 'unified'
-        ? result.unifiedContentAST
-        : type === 'deletions'
-          ? result.deletionsContentAST
-          : result.additionsContentAST;
-
-    if (gutterAST == null || contentAST == null) {
+    const specs = result.columns[type];
+    if (specs == null) {
       return undefined;
     }
-
-    const gutter = createGutterWrapper(gutterAST);
+    const cells = columnCells(specs);
+    const gutter = createGutterWrapper(cells.gutter);
     gutter.properties.style = `grid-row: span ${result.rowCount}`;
-    const contentColumn = createContentColumn(contentAST, result.rowCount);
+    const contentColumn = createContentColumn(cells.content, result.rowCount);
     return [gutter, contentColumn];
   }
 
@@ -1315,7 +1753,7 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     result: HunksRenderResult,
     tempChildren: ElementContent[] = []
   ): string {
-    return toHtml(this.renderFullAST(result, tempChildren));
+    return hastToHtml(this.renderFullAST(result, tempChildren));
   }
 
   public renderPartialHTML(
@@ -1323,9 +1761,9 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     columnType?: 'unified' | 'deletions' | 'additions'
   ): string {
     if (columnType == null) {
-      return toHtml(children);
+      return hastToHtml(children);
     }
-    return toHtml(
+    return hastToHtml(
       createHastElement({
         tagName: 'code',
         children,
@@ -1341,69 +1779,6 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
     );
   }
 
-  private getAnnotations(
-    type: 'unified',
-    deletionLineNumber: number | undefined,
-    additionLineNumber: number | undefined,
-    hunkIndex: number,
-    lineIndex: number
-  ): AnnotationSpan | undefined;
-  private getAnnotations(
-    type: 'split',
-    deletionLineNumber: number | undefined,
-    additionLineNumber: number | undefined,
-    hunkIndex: number,
-    lineIndex: number
-  ): { deletionSpan: AnnotationSpan; additionSpan: AnnotationSpan } | undefined;
-  private getAnnotations(
-    type: 'unified' | 'split',
-    deletionLineNumber: number | undefined,
-    additionLineNumber: number | undefined,
-    hunkIndex: number,
-    lineIndex: number
-  ):
-    | AnnotationSpan
-    | { deletionSpan: AnnotationSpan; additionSpan: AnnotationSpan }
-    | undefined {
-    const deletionSpan: AnnotationSpan = {
-      type: 'annotation',
-      hunkIndex,
-      lineIndex,
-      annotations: [],
-    };
-    if (deletionLineNumber != null) {
-      for (const anno of this.deletionAnnotations[deletionLineNumber] ?? []) {
-        deletionSpan.annotations.push(getLineAnnotationName(anno));
-      }
-    }
-    const additionSpan: AnnotationSpan = {
-      type: 'annotation',
-      hunkIndex,
-      lineIndex,
-      annotations: [],
-    };
-    if (additionLineNumber != null) {
-      for (const anno of this.additionAnnotations[additionLineNumber] ?? []) {
-        (type === 'unified' ? deletionSpan : additionSpan).annotations.push(
-          getLineAnnotationName(anno)
-        );
-      }
-    }
-    if (type === 'unified') {
-      if (deletionSpan.annotations.length > 0) {
-        return deletionSpan;
-      }
-      return undefined;
-    }
-    if (
-      additionSpan.annotations.length === 0 &&
-      deletionSpan.annotations.length === 0
-    ) {
-      return undefined;
-    }
-    return { deletionSpan, additionSpan };
-  }
-
   private renderHeader(diff: FileDiffMetadata): HASTElement {
     const { headerRenderMode, stickyHeader } = this.getOptionsWithDefaults();
     return createFileHeaderElement({
@@ -1414,254 +1789,29 @@ export class DiffHunksRenderer<LAnnotation = undefined> {
   }
 }
 
-function getModifiedLinesString(lines: number) {
-  return `${lines} unmodified line${lines > 1 ? 's' : ''}`;
+// Adds the rows of a plain result for one window to the plain result already
+// held for the same diff, and returns that result. Rows already present are
+// kept, so the rows on screen stay the same objects as the window moves.
+function addPlainRows(
+  current: ThemedDiffResult,
+  window: ThemedDiffResult
+): ThemedDiffResult {
+  addMissingRows(current.code.deletionLines, window.code.deletionLines);
+  addMissingRows(current.code.additionLines, window.code.additionLines);
+  return current;
 }
 
-function pushUnifiedInjectedRows(
-  rows: InjectedRow[],
-  context: ProcessContext
-): void {
-  for (const row of rows) {
-    context.unifiedContentAST.push(row.content);
-    context.pushToGutter('unified', row.gutter);
-    context.incrementRowCount(1);
+// Renames can supply 2 different languages, so lets go ahead and figure out
+// the required languages
+function getDiffLanguages(diff: FileDiffMetadata): SupportedLanguages[] {
+  if (diff.lang != null) {
+    return [diff.lang];
   }
-}
-
-function pushSplitInjectedRows(
-  rows: SplitInjectedRow[],
-  context: ProcessContext,
-  pendingSplitContext: PendingSplitContext
-): void {
-  for (const { deletion, addition } of rows) {
-    if (deletion == null && addition == null) {
-      continue;
-    }
-    const missingSide =
-      deletion != null && addition != null
-        ? undefined
-        : deletion == null
-          ? 'deletions'
-          : 'additions';
-
-    if (missingSide == null || pendingSplitContext.side !== missingSide) {
-      pendingSplitContext.flush();
-    }
-
-    if (deletion != null) {
-      context.deletionsContentAST.push(deletion.content);
-      context.pushToGutter('deletions', deletion.gutter);
-    }
-
-    if (addition != null) {
-      context.additionsContentAST.push(addition.content);
-      context.pushToGutter('additions', addition.gutter);
-    }
-
-    if (missingSide != null) {
-      pendingSplitContext.side = missingSide;
-      pendingSplitContext.increment();
-    }
-
-    context.incrementRowCount(1);
-  }
-}
-
-function pushLineWithAnnotation({
-  diffStyle,
-  type,
-  deletionLine,
-  additionLine,
-  unifiedSpan,
-  deletionSpan,
-  additionSpan,
-  createAnnotationElement,
-  context,
-}: PushLineWithAnnotation) {
-  let hasAnnotationRow = false;
-  if (diffStyle === 'unified') {
-    if (additionLine != null) {
-      context.unifiedContentAST.push(additionLine);
-    } else if (deletionLine != null) {
-      context.unifiedContentAST.push(deletionLine);
-    }
-    if (unifiedSpan != null) {
-      const lineType =
-        type === 'change'
-          ? deletionLine != null
-            ? 'change-deletion'
-            : 'change-addition'
-          : type;
-      context.unifiedContentAST.push(createAnnotationElement(unifiedSpan));
-      context.pushToGutter(
-        'unified',
-        createGutterGap(lineType, 'annotation', 1)
-      );
-      hasAnnotationRow = true;
-    }
-  } else if (diffStyle === 'split') {
-    if (deletionLine != null) {
-      context.deletionsContentAST.push(deletionLine);
-    }
-    if (additionLine != null) {
-      context.additionsContentAST.push(additionLine);
-    }
-    if (deletionSpan != null) {
-      const lineType =
-        type === 'change'
-          ? deletionLine != null
-            ? 'change-deletion'
-            : 'context'
-          : type;
-      context.deletionsContentAST.push(createAnnotationElement(deletionSpan));
-      context.pushToGutter(
-        'deletions',
-        createGutterGap(lineType, 'annotation', 1)
-      );
-      hasAnnotationRow = true;
-    }
-    if (additionSpan != null) {
-      const lineType =
-        type === 'change'
-          ? additionLine != null
-            ? 'change-addition'
-            : 'context'
-          : type;
-      context.additionsContentAST.push(createAnnotationElement(additionSpan));
-      context.pushToGutter(
-        'additions',
-        createGutterGap(lineType, 'annotation', 1)
-      );
-      hasAnnotationRow = true;
-    }
-  }
-  if (hasAnnotationRow) {
-    context.incrementRowCount(1);
-  }
-}
-
-function pushSeparator(
-  type: 'additions' | 'deletions' | 'unified',
-  {
-    hunkIndex,
-    collapsedLines,
-    rangeSize,
-    hunkSpecs,
-    isFirstHunk,
-    isLastHunk,
-    isExpandable,
-  }: PushSeparatorProps,
-  context: ProcessContext
-) {
-  if (collapsedLines <= 0) {
-    return;
-  }
-  const linesAST =
-    type === 'unified'
-      ? context.unifiedContentAST
-      : type === 'deletions'
-        ? context.deletionsContentAST
-        : context.additionsContentAST;
-
-  if (context.hunkSeparators === 'metadata') {
-    if (hunkSpecs != null) {
-      context.pushToGutter(
-        type,
-        createSeparator({
-          type: 'metadata',
-          content: hunkSpecs,
-          isFirstHunk,
-          isLastHunk,
-        })
-      );
-      linesAST.push(
-        createSeparator({
-          type: 'metadata',
-          content: hunkSpecs,
-          isFirstHunk,
-          isLastHunk,
-        })
-      );
-      if (type !== 'additions') {
-        context.incrementRowCount(1);
-      }
-    }
-    return;
-  }
-  if (context.hunkSeparators === 'simple') {
-    if (hunkIndex > 0) {
-      context.pushToGutter(
-        type,
-        createSeparator({ type: 'simple', isFirstHunk, isLastHunk: false })
-      );
-      linesAST.push(
-        createSeparator({ type: 'simple', isFirstHunk, isLastHunk: false })
-      );
-      if (type !== 'additions') {
-        context.incrementRowCount(1);
-      }
-    }
-    return;
-  }
-  const slotName = getHunkSeparatorSlotName(type, hunkIndex);
-  const chunked = rangeSize > context.expansionLineCount;
-  const expandIndex = isExpandable ? hunkIndex : undefined;
-  context.pushToGutter(
-    type,
-    createSeparator({
-      type: context.hunkSeparators,
-      content: getModifiedLinesString(collapsedLines),
-      expandIndex,
-      chunked,
-      slotName,
-      isFirstHunk,
-      isLastHunk,
-    })
-  );
-  linesAST.push(
-    createSeparator({
-      type: context.hunkSeparators,
-      content: getModifiedLinesString(collapsedLines),
-      expandIndex,
-      chunked,
-      slotName,
-      isFirstHunk,
-      isLastHunk,
-    })
-  );
-  if (type !== 'additions') {
-    context.incrementRowCount(1);
-  }
-  context.hunkData.push({
-    slotName,
-    hunkIndex,
-    lines: collapsedLines,
-    type,
-    expandable: isExpandable
-      ? { up: !isFirstHunk, down: !isLastHunk, chunked }
-      : undefined,
-  });
-}
-
-function withContentProperties(
-  lineNode: ElementContent | undefined,
-  contentProperties: Properties | undefined
-): ElementContent | undefined {
-  if (
-    lineNode == null ||
-    lineNode.type !== 'element' ||
-    contentProperties == null
-  ) {
-    return lineNode;
-  }
-  return {
-    ...lineNode,
-    properties: {
-      ...lineNode.properties,
-      ...contentProperties,
-    },
-  };
+  const deletionLang = getFiletypeFromFileName(diff.prevName ?? diff.name);
+  const additionLang = getFiletypeFromFileName(diff.name);
+  return deletionLang === additionLang
+    ? [additionLang]
+    : [deletionLang, additionLang];
 }
 
 function isDiffMassive(
@@ -1674,26 +1824,13 @@ function isDiffMassive(
   );
 }
 
-function calculateTrailingRangeSize(fileDiff: FileDiffMetadata): number {
-  const lastHunk = fileDiff.hunks.at(-1);
-  if (
-    lastHunk == null ||
-    fileDiff.isPartial ||
-    fileDiff.additionLines.length === 0 ||
-    fileDiff.deletionLines.length === 0
-  ) {
-    return 0;
-  }
-  const additionRemaining =
-    fileDiff.additionLines.length -
-    (lastHunk.additionLineIndex + lastHunk.additionCount);
-  const deletionRemaining =
-    fileDiff.deletionLines.length -
-    (lastHunk.deletionLineIndex + lastHunk.deletionCount);
-  if (additionRemaining !== deletionRemaining) {
-    throw new Error(
-      `DiffHunksRenderer.processDiffResult: trailing context mismatch (additions=${additionRemaining}, deletions=${deletionRemaining}) for ${fileDiff.name}`
-    );
-  }
-  return Math.min(additionRemaining, deletionRemaining);
+function canHydrateCollapsedContext(
+  fileDiff: FileDiffMetadata,
+  hasFileLoader: boolean
+): boolean {
+  return (
+    fileDiff.isPartial &&
+    hasFileLoader &&
+    (fileDiff.type === 'change' || fileDiff.type === 'rename-changed')
+  );
 }

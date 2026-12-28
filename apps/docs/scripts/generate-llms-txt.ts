@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'fs';
 import { dirname, extname, join } from 'path';
 import { pathToFileURL } from 'url';
 
@@ -39,19 +45,29 @@ const ROOT = join(import.meta.dir, '..');
 const DIFFS_SECTIONS = [
   'Overview',
   'Installation',
+  'BuildWithAgents',
   'CoreTypes',
+  'Highlighters',
   'ReactAPI',
   'VanillaAPI',
+  'CodeView',
+  'Edit',
   'Virtualization',
   'CustomHunkSeparators',
   'Utilities',
   'Styling',
   'Theming',
+  'Internationalization',
+  'TokenHooks',
   'WorkerPool',
   'SSR',
+  'HighlightsHighlighter',
+  'Words',
 ] as const;
 
 const TREES_SECTIONS = [
+  'Overview',
+  'BuildWithAgents',
   'Guides/ChooseYourIntegration',
   'Guides/GetStartedWithReact',
   'Guides/GetStartedWithVanilla',
@@ -62,6 +78,7 @@ const TREES_SECTIONS = [
   'Guides/CustomizeIcons',
   'Guides/ShowGitStatusAndRowAnnotations',
   'Guides/HandleLargeTreesEfficiently',
+  'Guides/WorkerLoading',
   'Guides/SSR',
   'Reference/SharedConcepts',
   'Reference/ReactAPI',
@@ -75,12 +92,19 @@ const SECTION_DESCRIPTIONS: Record<string, Record<string, string>> = {
   diffs: {
     Overview: 'What diffs is, architecture, and getting started',
     Installation: 'Package installation and entry points',
+    BuildWithAgents:
+      'The diffs agent skill, a paste-ready prompt for agents without skill support, and the plain-text docs',
     CoreTypes:
       'FileContents, FileDiffMetadata, and creating diffs from files or patches',
+    Highlighters:
+      'Choosing Shiki or Highlights for components, SSR, and worker pools',
     ReactAPI:
-      'MultiFileDiff, PatchDiff, FileDiff, File components and shared props',
+      'React components for CodeView, diffs, files, UnresolvedFile, EditProvider, and shared props',
     VanillaAPI:
-      'FileDiff and File classes, props, deprecated vanilla custom hunk separators, and low-level renderers',
+      'Vanilla classes for CodeView, FileDiff, File, UnresolvedFile, props, and low-level renderers',
+    CodeView:
+      'One virtualized scroll region for mixed file and diff lists, with scrollTo targeting, viewer-wide selection, sticky headers, and header/footer regions',
+    Edit: 'Edit mode for File components via Editor and EditProvider, with selections, history, search, actions, and shortcuts',
     Virtualization: 'Virtual scrolling for large diffs and files',
     CustomHunkSeparators:
       'Built-in separator presets, CSS customization hooks, and the discouraged vanilla escape hatch',
@@ -89,11 +113,23 @@ const SECTION_DESCRIPTIONS: Record<string, Record<string, string>> = {
     Styling: 'CSS variables, inline styles, and unsafe CSS injection',
     Theming:
       'Pierre Light/Dark themes, custom theme creation, and registration',
+    Internationalization:
+      'Translating diff text with the i18n store and ICU plural messages',
+    TokenHooks:
+      'Experimental token-level enter/leave/click callbacks for hover UI and LSP integrations',
     WorkerPool:
       'Off-main-thread syntax highlighting with configurable worker pools',
     SSR: 'Server-side rendering with preload functions for instant first paint',
+    HighlightsHighlighter:
+      'Highlights installation, agent skill, APIs, themes, languages, streaming, and incremental editing',
+    Words:
+      'Markdown to HTML and ANSI, React and DOM renderers, streaming, code plugins, Mermaid, math, and CJK emphasis',
   },
   trees: {
+    Overview:
+      'What trees is, the path-first model, and the React, vanilla, and SSR entry points',
+    BuildWithAgents:
+      'The trees agent skill, a paste-ready prompt for agents without skill support, and the plain-text docs',
     'Guides/ChooseYourIntegration':
       'Choosing between React and vanilla, with the shared path-first model',
     'Guides/GetStartedWithReact':
@@ -101,33 +137,35 @@ const SECTION_DESCRIPTIONS: Record<string, Record<string, string>> = {
     'Guides/GetStartedWithVanilla':
       'Vanilla quickstart with new FileTree, render, model methods, and prepared input',
     'Guides/ShapeTreeDataForFastRendering':
-      'When to use paths, prepared input, and presorted prepared input',
+      'Raw and prepared paths, presorted validation, rootOrder and custom sorting',
     'Guides/NavigateSelectionFocusAndSearch':
-      'Selection, focus, keyboard movement, and fileTreeSearchMode guidance',
+      'Reveal a file, keyboard shortcuts, built-in and external search',
     'Guides/RenameDragAndTriggerItemActions':
-      'Renaming, drag and drop, and optional context menu workflows',
+      'Renaming, drag hover timing, context menus and portals',
     'Guides/StyleAndThemeTheTree':
       'Host styling, CSS variables, themeToTreeStyles, and unsafeCSS guidance',
     'Guides/CustomizeIcons':
-      'Built-in icon sets, remaps, color mode, and sprite-sheet extension',
+      'File and folder icon overrides, SVG sprites, and the minimal bundle',
     'Guides/ShowGitStatusAndRowAnnotations':
       'Built-in gitStatus signals and custom row decorations',
     'Guides/HandleLargeTreesEfficiently':
-      'Prepared input, virtualization settings, and SSR guidance for large trees',
+      'Presorted strings and bytes, optional WebAssembly, streaming, virtualization, and SSR',
+    'Guides/WorkerLoading':
+      'Experimental compact snapshots, worker setup, React and vanilla examples, and main-thread fallback',
     'Guides/SSR':
       'Server preload, React and vanilla hydration, and opaque SSR handoff guidance',
     'Reference/SharedConcepts':
-      'Path-first identity, shared options, search modes, mutation vocabulary, and SSR framing',
+      'All constructor options, sticky folders, labels, truncation and search modes',
     'Reference/ReactAPI':
       'useFileTree, FileTree, selector hooks, and React-specific composition lookup',
     'Reference/VanillaAPI':
-      'FileTree construction, lifecycle, imperative methods, and subscriptions',
+      'FileTree lifecycle, saved expansion, streams, folder loading, edits and mutation events',
     'Reference/SSRAPI':
-      'preloadFileTree, serializeFileTreeSsrPayload, and hydration handoff rules',
+      'Server preload, serialization modes, hydration and custom element registration',
     'Reference/StylingAndTheming':
-      'Host styling, CSS variable families, fallback precedence, and theme helpers',
+      'CSS override reference, selection, spacing, icon colors and theme helpers',
     'Reference/Icons':
-      'Icon sets, FileTreeIconConfig, remap precedence, and runtime touchpoints',
+      'Icon sets, remapping, the icon resolver and built-in sprites',
   },
 };
 
@@ -144,7 +182,7 @@ const EXCLUDED_CONSTANTS = new Set([
   'THEMING_PALETTE_DARK',
 ]);
 
-const SEE_ALSO: Record<Exclude<ProductId, 'diffshub'>, Product['seeAlso']> = {
+const SEE_ALSO: Record<ProductId, Product['seeAlso']> = {
   diffs: [
     {
       label: '@pierre/trees',
@@ -287,14 +325,23 @@ function stripJsx(mdx: string): string {
 }
 
 function cleanMarkdown(md: string): string {
-  return md
-    .replace(/\s*\[toc-ignore\]/g, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return (
+    md
+      .replace(/\s*\[toc-ignore\]/g, '')
+      // MDX headings escape `&` as an HTML entity; decode it so the plain-text
+      // output reads as markdown, not markup.
+      .replace(/&amp;/g, '&')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+  );
 }
 
 function processMdx(raw: string): string {
-  const withNotices = processNotices(raw);
+  // Keep the Markdown table inside a `<SearchableTable>` wrapper.
+  const withNotices = processNotices(raw).replace(
+    /^<\/?SearchableTable[^>]*>\n/gm,
+    ''
+  );
   const stripped = stripJsx(withNotices);
   return cleanMarkdown(stripped);
 }
@@ -328,7 +375,7 @@ function hasFileContents(
   if (typeof value !== 'object' || value === null || !('file' in value)) {
     return false;
   }
-  const file = (value as { file: unknown }).file;
+  const file = value.file;
   if (typeof file !== 'object' || file === null) return false;
   const f = file as { name?: unknown; contents?: unknown };
   return typeof f.contents === 'string' && typeof f.name === 'string';
@@ -343,7 +390,6 @@ const LABEL_OVERRIDES: Record<string, string> = {
   SSR_USAGE_CLIENT: 'Client Component',
   THEMING_REGISTER_THEME: 'Registering Custom Themes',
   THEMING_USE_IN_COMPONENT: 'Using Custom Themes in Components',
-  WORKER_POOL_USAGE: 'Basic Usage',
 };
 
 const LABEL_PREFIXES_TO_STRIP = [
@@ -354,6 +400,8 @@ const LABEL_PREFIXES_TO_STRIP = [
   'SSR_',
   'STYLING_CODE_',
   'THEMING_',
+  'HIGHLIGHTS_',
+  'WORDS_',
   'VIRTUALIZATION_',
   'OVERVIEW_',
   'TREES_',
@@ -493,27 +541,102 @@ function generateLlmsFullTxt(product: Product): string {
 
 // ── Main ────────────────────────────────────────────────────────────────────
 
-// Only the products that actually ship docs need llms.txt output. Stub
-// microsites (e.g. `diffshub`) have nothing to generate and intentionally
-// don't appear in these records or the SEE_ALSO map above.
-type LlmsProductId = Exclude<ProductId, 'diffshub'>;
-
-const PRODUCT_SECTIONS: Record<LlmsProductId, readonly string[]> = {
+const PRODUCT_SECTIONS: Record<ProductId, readonly string[]> = {
   diffs: DIFFS_SECTIONS,
   trees: TREES_SECTIONS,
 };
 
-const DOCS_PREFIX: Record<LlmsProductId, string> = {
+const DOCS_PREFIX: Record<ProductId, string> = {
   diffs: '(diffs)/docs',
   trees: '(trees)/docs',
 };
 
-const LLMS_DOCS_URL: Record<LlmsProductId, string> = {
+const LLMS_DOCS_URL: Record<ProductId, string> = {
   diffs: 'https://diffs.com/docs',
   trees: 'https://trees.software/docs',
 };
 
-function resolveProductId(): LlmsProductId {
+// A docs dir is a section when it contains its section MDX file (content.mdx,
+// or the MDX_FILENAME_OVERRIDES filename for that dir).
+function isSectionDir(docsPrefix: string, dirName: string): boolean {
+  const mdxFilename =
+    MDX_FILENAME_OVERRIDES[`${docsPrefix}/${dirName}`] ?? 'content.mdx';
+  return existsSync(join(ROOT, 'app', docsPrefix, dirName, mdxFilename));
+}
+
+// Discover a product's section dirs by scanning `app/<docsPrefix>`. A dir
+// containing its section MDX is a section; anything else is treated as a
+// grouping dir (trees' Guides/Reference) and its immediate children are
+// checked one level deep.
+function discoverSectionDirs(docsPrefix: string): string[] {
+  const base = join(ROOT, 'app', docsPrefix);
+  const discovered: string[] = [];
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (isSectionDir(docsPrefix, entry.name)) {
+      discovered.push(entry.name);
+      continue;
+    }
+    for (const child of readdirSync(join(base, entry.name), {
+      withFileTypes: true,
+    })) {
+      if (!child.isDirectory()) continue;
+      const nested = `${entry.name}/${child.name}`;
+      if (isSectionDir(docsPrefix, nested)) discovered.push(nested);
+    }
+  }
+  return discovered;
+}
+
+// Fail the build when the hardcoded section registries drift from the docs
+// dirs on disk. Section order must stay hand-maintained (it mirrors each
+// page's render order, which a filesystem scan cannot derive), so this guard
+// keeps the second source of truth honest: an unregistered dir, a stale
+// entry, or a missing description fails the very next build. Both products
+// are checked regardless of NEXT_PUBLIC_SITE, so a diffs build catches trees
+// drift too.
+function assertSectionRegistriesComplete(): void {
+  const problems: string[] = [];
+  for (const productId of ['diffs', 'trees'] as const) {
+    const listName =
+      productId === 'diffs' ? 'DIFFS_SECTIONS' : 'TREES_SECTIONS';
+    const registered = PRODUCT_SECTIONS[productId];
+    const registeredSet = new Set(registered);
+    const discovered = new Set(discoverSectionDirs(DOCS_PREFIX[productId]));
+
+    const missing = [...discovered].filter((dir) => !registeredSet.has(dir));
+    const stale = registered.filter((dir) => !discovered.has(dir));
+    const undescribed = registered.filter(
+      (dir) => SECTION_DESCRIPTIONS[productId]?.[dir] == null
+    );
+
+    if (missing.length > 0) {
+      problems.push(
+        `[${productId}] docs dirs not registered in ${listName}: ${missing.join(', ')}`
+      );
+    }
+    if (stale.length > 0) {
+      problems.push(
+        `[${productId}] ${listName} entries with no MDX on disk: ${stale.join(', ')}`
+      );
+    }
+    if (undescribed.length > 0) {
+      problems.push(
+        `[${productId}] sections missing SECTION_DESCRIPTIONS entries: ${undescribed.join(', ')}`
+      );
+    }
+  }
+
+  if (problems.length > 0) {
+    throw new Error(
+      'generate-llms-txt: section registries drifted from the docs dirs on disk.\n' +
+        problems.map((problem) => `  - ${problem}`).join('\n') +
+        '\nRegister each new docs dir in its section list (in page render order) and add a SECTION_DESCRIPTIONS entry.'
+    );
+  }
+}
+
+function resolveProductId(): ProductId {
   const site = process.env.NEXT_PUBLIC_SITE ?? 'diffs';
   if (site !== 'diffs' && site !== 'trees') {
     throw new Error(
@@ -524,12 +647,7 @@ function resolveProductId(): LlmsProductId {
 }
 
 async function main() {
-  // Diffshub is a stub microsite with no MDX docs, so there is nothing to
-  // generate. Exit cleanly so the build pipeline succeeds for that site.
-  if ((process.env.NEXT_PUBLIC_SITE ?? 'diffs') === 'diffshub') {
-    console.log('diffshub has no docs; skipping llms.txt generation.');
-    return;
-  }
+  assertSectionRegistriesComplete();
 
   // Each Vercel deployment (diffs.com vs trees.software) builds from the same
   // codebase with NEXT_PUBLIC_SITE selecting the active product. Both sites

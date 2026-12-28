@@ -4,6 +4,7 @@ import { resolve } from 'path';
 
 import { parseMergeConflictDiffFromFile } from '../src/utils/parseMergeConflictDiffFromFile';
 import { splitFileContents } from '../src/utils/splitFileContents';
+import { hunkDigest, verifyHunkLineValues } from './testUtils';
 
 const fileConflictLarge = readFileSync(
   resolve(__dirname, '../../../apps/demo/src/mocks/fileConflictLarge.txt'),
@@ -152,17 +153,97 @@ describe('parseMergeConflictDiffFromFile', () => {
     ]);
   });
 
-  test('large conflict harness snapshots and timing for multiple maxContentLines', () => {
-    const maxContentLinesCases = [10, 3, Infinity] as const;
+  test('normalizes zero-count hunk sides for whole-file conflicts', () => {
+    // A conflict with an empty incoming side and no surrounding context
+    // produces a deletion-only hunk. Its addition side must land on the
+    // unified `N,0` convention (additionStart 0 at file start) so boundary
+    // math doesn't invent a collapsed row before the hunk.
+    const currentOnly = parseMergeConflictDiffFromFile({
+      name: 'deleted.ts',
+      contents: '<<<<<<< HEAD\nalpha\nbeta\n=======\n>>>>>>> feature\n',
+    });
+    expect(verifyHunkLineValues(currentOnly.fileDiff)).toEqual([]);
+    expect(currentOnly.fileDiff.type).toBe('deleted');
+    expect(currentOnly.fileDiff.hunks).toHaveLength(1);
+    expect(currentOnly.fileDiff.hunks[0]).toMatchObject({
+      additionStart: 0,
+      additionCount: 0,
+      deletionStart: 1,
+      deletionCount: 2,
+      collapsedBefore: 0,
+      splitLineStart: 0,
+      unifiedLineStart: 0,
+      hunkSpecs: '@@ -1,2 +0,0 @@\n',
+    });
+    expect(currentOnly.fileDiff.splitLineCount).toBe(2);
+    expect(currentOnly.fileDiff.unifiedLineCount).toBe(2);
 
-    for (const maxContextLines of maxContentLinesCases) {
-      const result = parseMergeConflictDiffFromFile(
-        { name: 'fileConflictLarge.ts', contents: fileConflictLarge },
-        maxContextLines
+    // The mirrored case: empty current side, so the deletion side is the
+    // zero-count one (matches git's `-0,0` header for new files).
+    const incomingOnly = parseMergeConflictDiffFromFile({
+      name: 'new.ts',
+      contents: '<<<<<<< HEAD\n=======\nalpha\nbeta\n>>>>>>> feature\n',
+    });
+    expect(verifyHunkLineValues(incomingOnly.fileDiff)).toEqual([]);
+    expect(incomingOnly.fileDiff.type).toBe('new');
+    expect(incomingOnly.fileDiff.hunks).toHaveLength(1);
+    expect(incomingOnly.fileDiff.hunks[0]).toMatchObject({
+      additionStart: 1,
+      additionCount: 2,
+      deletionStart: 0,
+      deletionCount: 0,
+      collapsedBefore: 0,
+      hunkSpecs: '@@ -0,0 +1,2 @@\n',
+    });
+    expect(incomingOnly.fileDiff.splitLineCount).toBe(2);
+    expect(incomingOnly.fileDiff.unifiedLineCount).toBe(2);
+  });
+
+  test('large conflict harness stays consistent across maxContextLines', () => {
+    const maxContextLinesCases = [3, 10, Infinity] as const;
+    const hunkRowTotals = new Map<number, number>();
+
+    for (const maxContextLines of maxContextLinesCases) {
+      const { currentFile, incomingFile, fileDiff, actions } =
+        parseMergeConflictDiffFromFile(
+          { name: 'fileConflictLarge.ts', contents: fileConflictLarge },
+          maxContextLines
+        );
+
+      // Hunk metadata must be internally consistent at every context width
+      expect(verifyHunkLineValues(fileDiff)).toEqual([]);
+
+      // The diff sides are exactly the conflict-free current/incoming texts
+      expect(fileDiff.deletionLines).toEqual(
+        splitFileContents(currentFile.contents)
       );
-      expect(result).toMatchSnapshot(
-        `fileConflictLarge raw-result maxContentLines=${maxContextLines}`
+      expect(fileDiff.additionLines).toEqual(
+        splitFileContents(incomingFile.contents)
+      );
+      expect(currentFile.contents).not.toMatch(/^<{7} /m);
+      expect(currentFile.contents).not.toMatch(/^={7}$/m);
+      expect(currentFile.contents).not.toMatch(/^>{7} /m);
+      expect(incomingFile.contents).not.toMatch(/^<{7} /m);
+      expect(incomingFile.contents).not.toMatch(/^={7}$/m);
+      expect(incomingFile.contents).not.toMatch(/^>{7} /m);
+
+      // One resolvable action per conflict region in the fixture
+      expect(actions).toHaveLength(44);
+
+      hunkRowTotals.set(
+        maxContextLines,
+        fileDiff.hunks.reduce((sum, hunk) => sum + hunk.unifiedLineCount, 0)
+      );
+
+      // Compact geometry lock; the full parse result is covered by the
+      // invariants above
+      expect(hunkDigest(fileDiff)).toMatchSnapshot(
+        `fileConflictLarge digest maxContextLines=${maxContextLines}`
       );
     }
+
+    // Wider context windows can only grow the rows that hunks occupy
+    expect(hunkRowTotals.get(3)!).toBeLessThan(hunkRowTotals.get(10)!);
+    expect(hunkRowTotals.get(10)!).toBeLessThan(hunkRowTotals.get(Infinity)!);
   });
 });

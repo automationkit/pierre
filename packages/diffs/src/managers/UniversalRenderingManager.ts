@@ -1,6 +1,6 @@
 type Callback = (time: number) => unknown;
 
-let callbacks = new Set<Callback>();
+const callbacks = new Set<Callback>();
 let frameId: null | number = null;
 
 // TODO(amadeus): Figure out a proper name for this module...
@@ -10,11 +10,21 @@ export function queueRender(callback: Callback): void {
 }
 
 export function dequeueRender(callback: Callback): void {
-  callbacks.delete(callback);
-  if (callbacks.size === 0 && frameId != null) {
+  if (callbacks.delete(callback) && callbacks.size === 0 && frameId != null) {
     cancelAnimationFrame(frameId);
     frameId = null;
   }
+}
+
+// Drops every queued callback and cancels the pending frame. The guard
+// matters in test teardown, where the harness may have already removed the
+// requestAnimationFrame globals.
+export function clearRenderQueue(): void {
+  callbacks.clear();
+  if (frameId != null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(frameId);
+  }
+  frameId = null;
 }
 
 function render(time: number): void {

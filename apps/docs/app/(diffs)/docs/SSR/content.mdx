@@ -36,6 +36,26 @@ corresponding React component for automatic hydration.
 
 <DocsCodeExample {...usageClient} />
 
+### Deferring the highlighter
+
+Hydrating prerendered HTML normally starts loading the highlighter right away,
+so it is ready for the next render. When the prerendered content rarely changes,
+set `deferHydrationHighlight: true` in the options you preload and hydrate with:
+hydration then keeps the prerendered markup as is, and the highlighter (with its
+engine, themes and languages) loads only once a render needs it, such as new
+contents or options. The option applies to `File` and `FileDiff` hydration; it
+has no effect with a worker pool, or inside a `Virtualizer`, whose first render
+loads the highlighter.
+
+```tsx
+const preloaded = await preloadFile({
+  file,
+  options: { theme: 'pierre-dark', deferHydrationHighlight: true },
+});
+
+<File {...preloaded} />;
+```
+
 ### Preloaders
 
 We provide several preload functions to handle different input formats. Choose
@@ -66,13 +86,17 @@ Preloads a diff from a `FileDiffMetadata` object. Use this when you already have
 parsed diff metadata (e.g., from `parseDiffFromFile` or `parsePatchFiles`).
 Spread into the `FileDiff` component.
 
+The lower-level `preloadDiffHTML` helper also accepts direct file contents. Use
+`oldFile: null` for a new file, or `newFile: null` for a deleted file.
+
 <DocsCodeExample {...preloadFileDiff} />
 
 #### preloadMultiFileDiff
 
-Preloads a diff directly from old and new file contents. This is the simplest
-option when you have the raw file contents and want to generate a diff. Spread
-into the `MultiFileDiff` component.
+Preloads a diff directly from file contents. This is the simplest option when
+you have raw file contents and want to generate a diff. Pass both sides for a
+changed file, `oldFile: null` for a new file, or `newFile: null` for a deleted
+file. Spread into the `MultiFileDiff` component.
 
 <DocsCodeExample {...preloadMultiFileDiff} />
 

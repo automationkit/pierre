@@ -2,32 +2,39 @@ import type { FileOptions } from '../components/File';
 import { FileRenderer } from '../renderers/FileRenderer';
 import type { FileContents, LineAnnotation } from '../types';
 import {
+  createCoreStyleElement,
   createStyleElement,
   createThemeStyleElement,
 } from '../utils/createStyleElement';
 import { wrapThemeCSS } from '../utils/cssWrappers';
+import { shouldUseTokenTransformer } from '../utils/shouldUseTokenTransformer';
 import { renderHTML } from './renderHTML';
 
-export type PreloadFileOptions<LAnnotation> = {
+export type PreloadFileOptions<LAnnotation, Caret> = {
   file: FileContents;
-  options?: FileOptions<LAnnotation>;
+  options?: FileOptions<LAnnotation, Caret>;
   annotations?: LineAnnotation<LAnnotation>[];
 };
 
-export interface PreloadedFileResult<LAnnotation> {
+export interface PreloadedFileResult<LAnnotation, Caret> {
   file: FileContents;
-  options?: FileOptions<LAnnotation>;
+  options?: FileOptions<LAnnotation, Caret>;
   annotations?: LineAnnotation<LAnnotation>[];
   prerenderedHTML: string;
 }
 
-export async function preloadFile<LAnnotation = undefined>({
+export async function preloadFile<LAnnotation = undefined, Caret = undefined>({
   file,
   options,
   annotations,
-}: PreloadFileOptions<LAnnotation>): Promise<PreloadedFileResult<LAnnotation>> {
+}: PreloadFileOptions<LAnnotation, Caret>): Promise<
+  PreloadedFileResult<LAnnotation, Caret>
+> {
   const fileRenderer = new FileRenderer<LAnnotation>({
     ...options,
+    // Match the client's option snapshot: token callbacks imply the
+    // transformer, so server markup hydrates into identical client renders.
+    useTokenTransformer: shouldUseTokenTransformer(options),
     headerRenderMode:
       options?.renderCustomHeader != null ? 'custom' : 'default',
   });
@@ -38,7 +45,7 @@ export async function preloadFile<LAnnotation = undefined>({
   }
 
   const fileResult = await fileRenderer.asyncRender(file);
-  const children = [createStyleElement(fileResult.css, true)];
+  const children = [createCoreStyleElement()];
 
   children.push(
     createThemeStyleElement(

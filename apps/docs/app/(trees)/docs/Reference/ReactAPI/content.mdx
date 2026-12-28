@@ -1,32 +1,58 @@
 ### React API
 
-The React entry point lives in `@pierre/trees/react`. It is a thin React
-integration layer over the same imperative model the vanilla runtime uses.
-
-#### React model-first story
-
-Start with `useFileTree(options)`, not with a giant controlled component. The
-hook creates one stable model for the component lifetime. Later option changes
-are not a controlled reconfiguration path. Update the model through model
-methods instead.
+Import `useFileTree` and `FileTree` from `@pierre/trees/react`. The hook creates
+a stable model and the component mounts it. Use model methods to apply updates
+after the first render.
 
 <DocsCodeExample {...REACT_API_EXAMPLE} />
 
-For the shared option meanings behind that call, read
-[Shared concepts](#shared-concepts-shared-option-groups).
+See [shared options](#shared-concepts-shared-option-groups) for defaults. For a
+changing listing, call `model.resetPaths(nextPaths)`. To change a
+construction-only option like `rootOrder`, remount the component that calls
+`useFileTree` with a new key.
+
+#### Connecting async sources
+
+The model from `useFileTree()` supports
+[ordered streams](#vanilla-api-streaming-ordered-paths) and
+[loading on expand](#vanilla-api-fetching-on-expand). Attach sources on the
+client after hydration. Keep the source stable for the lifetime of the listing.
+
+```tsx
+useEffect(() => {
+  const run = model.streamPaths(source, {
+    after: lastPreviewPath,
+    estimatedVisibleRowCount: visibleRowsInListing,
+  });
+  void run.done.then((result) => {
+    if (result.status === 'error') console.error(result.error);
+  });
+  return () => run.cancel();
+}, [model, source, lastPreviewPath, visibleRowsInListing]);
+```
+
+Cancelling keeps committed rows. If you restart the same listing, resume from
+the returned `lastPath` to avoid replaying those rows. For a different listing,
+reset the model or remount the component with a new key. A folder loader returns
+a connection whose `dispose()` belongs in the effect cleanup.
+
+For [experimental worker loading](#load-a-tree-in-a-worker-experimental), use
+the [React example](#load-a-tree-in-a-worker-experimental-react). The snapshot
+includes the preview. If you cancel, restart with the whole listing. For a new
+revision, remount the component with a new key and the matching preview.
 
 #### `useFileTree(...)`
 
 `useFileTree(...)`:
 
-- accepts the shared tree options surface
-- creates the model exactly once
-- cleans the model up when the React component unmounts
+- accepts the shared tree-options surface
+- creates the model one time
+- cleans up the model when the React component unmounts
 - returns `UseFileTreeResult`, which currently exposes `model`
 
-Keep using model methods such as `resetPaths(...)`, `setComposition(...)`,
-`setGitStatus(...)`, `setIcons(...)`, and the search or mutation methods when
-the tree changes after mount.
+Use model methods when the tree changes after mount. The methods include
+`resetPaths(...)`, `setComposition(...)`, `setGitStatus(...)`, `setIcons(...)`,
+`setLabels(...)`, and the search or mutation methods.
 
 #### `<FileTree />`
 
@@ -48,20 +74,14 @@ Behavior notes:
 - it renders the model into the host element
 - it hydrates instead of rendering fresh when matching preloaded content is
   already present
-- it uses `id ?? preloadedData?.id` for host identity when hydration is involved
-- `header` and `renderContextMenu` layer React rendering onto the model's
+- it uses `id ?? preloadedData?.id` for host identity during hydration
+- `header` and `renderContextMenu` add React rendering onto the model
   composition surface
 
 #### Reading tree state from React
 
-React components read from the model through selector hooks and write back
-through model methods.
-
-Common read patterns include:
-
-- selected paths for sibling panels or action bars
-- search state for search inputs and result counts
-- custom derived snapshots such as "is this path focused?"
+Subscribe to the smallest value your UI needs. For example, subscribe to the
+focused path for a breadcrumb or to selected paths for a toolbar.
 
 #### Selector hooks
 
@@ -78,7 +98,7 @@ Common read patterns include:
 
 `useFileTreeSearch(model)`
 
-- returns the current search snapshot plus model-backed actions
+- returns the current search snapshot and the model-backed actions
 - snapshot fields: `isOpen`, `matchingPaths`, `value`
 - actions: `open(initialValue?)`, `close()`, `setValue(value)`,
   `focusNextMatch()`, `focusPreviousMatch()`
@@ -87,19 +107,10 @@ Common read patterns include:
 
 #### Writing to the model from React
 
-React writes through the same imperative model methods the vanilla runtime
-exposes.
-
-Typical write paths are:
-
-- focus and selection methods on the model or item handles, including
-  `scrollToPath(...)` when you want to reveal a path without moving DOM focus
-  and optional model focus changes
-- search methods such as `setSearch(...)` and `openSearch(...)`
-- mutation methods such as `add(...)`, `remove(...)`, `move(...)`, `batch(...)`,
-  and `resetPaths(...)`
-- runtime reconfiguration methods such as `setComposition(...)`,
-  `setGitStatus(...)`, and `setIcons(...)`
+The hook returns the same [model methods](#vanilla-api) as the vanilla class.
+For example, use `model.scrollToPath(path)` to reveal a visible row. For
+[unloaded paths](#vanilla-api-fetching-on-expand), open the ancestors first. To
+apply filesystem changes, see [editing paths](#vanilla-api-editing-paths).
 
 #### React-specific composition surface
 
@@ -109,26 +120,21 @@ React adds two high-level composition props on top of the model:
 - `renderContextMenu(item, context)` for React-rendered context menus
 
 Use them when the menu or header belongs in React. The shared meaning of the
-underlying composition options still lives in
+composition options is in
 [Shared concepts](#shared-concepts-interaction-and-editing-options).
 
 #### Mutation and subscriptions from React
 
-Use selector hooks when React UI needs reactive reads. Use
-`model.onMutation(...)` when you need semantic side effects such as persistence,
-logging, or analytics around add, remove, move, reset, or batch operations.
+For side effects, return the unsubscribe function from a React effect. For
+example, log individual moves with this subscription.
 
-#### Hydration boundary
+```tsx
+useEffect(() => {
+  return model.onMutation('move', ({ from, to }) => console.log(from, to));
+}, [model]);
+```
 
-The React runtime consumes server preload through `preloadedData` on
-`<FileTree />`. The model still comes from `useFileTree(...)`, and the client
-must use matching tree-defining options.
-
-For the preload contract, read [SSR API](#ssr-api). For workflow guidance, read
-[SSR](#ssr).
-
-#### Appearance boundary
-
-Style the React host with normal host props such as `className` and `style`. For
-deeper lookup, use [Styling and theming](#styling-and-theming) and
-[Icons](#icons).
+For moves inside batches,
+[observe batch events too](#vanilla-api-subscriptions-and-external-systems). See
+[SSR](#ssr-react-flow) for hydration and [styling](#styling-and-theming) for
+host styles.

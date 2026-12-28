@@ -10,8 +10,10 @@ import {
 } from './builder';
 import {
   addPath,
+  applyRootOrder,
   collectAncestorIds,
   findNodeId,
+  flushChildOrder,
   getDirectoryIndex,
   listPaths,
   materializeNodePath,
@@ -20,10 +22,13 @@ import {
   removePath,
   requireNode,
 } from './canonical';
+import type { PendingChildOrder } from './canonical';
 import {
+  ensureChildIdByNameId,
   PATH_STORE_CHILD_INDEX_CHUNK_THRESHOLD_EXTERNAL,
   rebuildVisibleChildChunks,
 } from './child-index';
+import { validateChildPage } from './child-page';
 import {
   cleanupPathStoreState,
   hasActiveCleanupBlockingLoads,
@@ -40,8 +45,16 @@ import {
   recordEvent,
   subscribe,
 } from './events';
-import { getFlattenedChildDirectoryId } from './flatten';
-import { getNodeDepth, isDirectoryNode } from './internal-types';
+import {
+  getFlattenedChildDirectoryId,
+  getFlattenedTerminalDirectoryId,
+} from './flatten';
+import {
+  getNodeDepth,
+  hasNodeFlag,
+  isDirectoryNode,
+  PATH_STORE_NODE_FLAG_EXPLICIT,
+} from './internal-types';
 import type { NodeId } from './internal-types';
 import {
   getBenchmarkInstrumentation,
@@ -154,7 +167,7 @@ function initializeOpenVisibleCounts(state: PathStoreState): void {
     currentIndex.totalChildVisibleSubtreeCount = totalChildVisibleSubtreeCount;
     // Avoid the rebuildVisibleChildChunks function call for directories that
     // don't need chunk sums. The threshold matches the internal constant;
-    // createPresortedDirectoryChildIndex initializes childVisibleChunkSums
+    // createLazyDirectoryChildIndex initializes childVisibleChunkSums
     // to null already, so directories below the threshold need no write.
     if (childCount >= PATH_STORE_CHILD_INDEX_CHUNK_THRESHOLD_EXTERNAL) {
       rebuildVisibleChildChunks(nodes, currentIndex);
@@ -234,7 +247,10 @@ function canInitializeOpenVisibleCounts(
 export class PathStore {
   readonly #state: PathStoreState;
 
-  public constructor(options: PathStoreConstructorOptions = {}) {
+  public constructor(
+    options: PathStoreConstructorOptions = {},
+    compareRootNames?: PathStoreState['compareRootNames']
+  ) {
     const instrumentation = getBenchmarkInstrumentation(options);
     const builder = withBenchmarkPhase(
       instrumentation,
@@ -316,6 +332,9 @@ export class PathStore {
           'store.state.initializeExpandedPaths',
           () => this.initializeExpandedPaths(options.initialExpandedPaths)
         );
+    // Expansion scans expect the original input order. Reorder roots after
+    // the scan and before building visible row indexes.
+    if (compareRootNames != null) applyRootOrder(this.#state, compareRootNames);
     const canUseOpenVisibleCounts =
       useExplicitOpenExpansionFastPath ||
       canInitializeOpenVisibleCounts(options) ||
@@ -360,6 +379,63 @@ export class PathStore {
     return prepareCanonicalPresortedInput(paths);
   }
 
+  // list() returns files and explicit empty directories. Starting with the
+  // live node count lets us skip every file and avoid materializing paths.
+  public getPathCount(): number {
+    const { activeNodeCount, snapshot } = this.#state;
+    let count = activeNodeCount;
+    for (const [id, directory] of snapshot.directories) {
+      if (
+        id !== snapshot.rootId &&
+        (directory.childIds.length > 0 ||
+          !hasNodeFlag(
+            requireNode(this.#state, id),
+            PATH_STORE_NODE_FLAG_EXPLICIT
+          ))
+      ) {
+        count--;
+      }
+    }
+    return count;
+  }
+
+  // Closed-by-default trees track every open folder in the override set.
+  // Open and depth defaults also apply to folders hidden by a closed parent.
+  public getExpandedDirectoryPaths(): string[] {
+    const state = this.#state;
+    const ids =
+      state.defaultExpansion === 'closed'
+        ? state.expandedDirectoryIds
+        : state.snapshot.directories.keys();
+    const paths: string[] = [];
+    for (const id of ids) {
+      if (id !== state.snapshot.rootId && isDirectoryExpanded(state, id)) {
+        paths.push(materializeNodePath(state, id));
+      }
+    }
+    return paths;
+  }
+
+  // Resolve the directory controlling a flattened row even under a closed ancestor.
+  public getFlattenedTerminalPath(path: string): string {
+    const id = this.requireDirectoryNodeId(path);
+    return materializeNodePath(
+      this.#state,
+      getFlattenedTerminalDirectoryId(this.#state, id)
+    );
+  }
+
+  // Include implicit folders without walking their descendants.
+  public listChildren(path: string | null): string[] {
+    const id =
+      path === null
+        ? this.#state.snapshot.rootId
+        : this.requireDirectoryNodeId(path);
+    return getDirectoryIndex(this.#state, id).childIds.map((child) =>
+      materializeNodePath(this.#state, child)
+    );
+  }
+
   public list(path?: string): string[] {
     return withBenchmarkPhase(this.#state.instrumentation, 'store.list', () =>
       listPaths(this.#state, path)
@@ -367,6 +443,10 @@ export class PathStore {
   }
 
   public add(path: string): void {
+    this.addAndRecord(path);
+  }
+
+  private addAndRecord(path: string, pending?: PendingChildOrder): void {
     withBenchmarkPhase(this.#state.instrumentation, 'store.add', () => {
       const previousVisibleCount = getVisibleCount(this.#state);
       recordEvent(
@@ -374,7 +454,7 @@ export class PathStore {
         finalizeEvent(
           this.#state,
           previousVisibleCount,
-          addPath(this.#state, path)
+          addPath(this.#state, path, pending)
         )
       );
     });
@@ -420,10 +500,10 @@ export class PathStore {
         return;
       }
 
-      for (const operation of operations) {
+      forEachMutation(this.#state, operations, (operation, pending) => {
         switch (operation.type) {
           case 'add':
-            this.add(operation.path);
+            this.addAndRecord(operation.path, pending);
             break;
           case 'remove':
             this.remove(operation.path, { recursive: operation.recursive });
@@ -434,7 +514,7 @@ export class PathStore {
             });
             break;
         }
-      }
+      });
     });
   }
 
@@ -479,13 +559,17 @@ export class PathStore {
 
   /**
    * Resolves a path to its visible row index without building a full projection
-   * index. Returns null when the path is unknown or currently hidden.
+   * index. By default only the terminal path identifies a flattened row.
+   * With includeFlattened, each segment resolves to that same visible index.
    */
-  public getVisibleIndex(path: string): number | null {
+  public getVisibleIndex(
+    path: string,
+    includeFlattened = false
+  ): number | null {
     return withBenchmarkPhase(
       this.#state.instrumentation,
       'store.getVisibleIndex',
-      () => getVisibleIndexByPath(this.#state, path)
+      () => getVisibleIndexByPath(this.#state, path, includeFlattened)
     );
   }
 
@@ -557,6 +641,17 @@ export class PathStore {
     handler: (event: PathStoreEventForType<TType>) => void
   ): () => void {
     return subscribe(this.#state, type, handler);
+  }
+
+  // Only directories with load metadata can be unloaded. Avoid a full path
+  // listing when connecting a loader to an otherwise fully populated tree.
+  public getUnloadedDirectories(): string[] {
+    const paths: string[] = [];
+    for (const [id, info] of this.#state.directoryLoadInfoById) {
+      if (info.state === 'unloaded')
+        paths.push(materializeNodePath(this.#state, id));
+    }
+    return paths;
   }
 
   public getDirectoryLoadState(path: string): PathStoreDirectoryLoadState {
@@ -663,8 +758,7 @@ export class PathStore {
         const childEvents: import('./public-types').PathStoreSemanticEvent[] =
           [];
 
-        for (const operation of patch.operations) {
-          assertOperationTargetsDirectory(directoryPath, operation);
+        forEachMutation(this.#state, patch.operations, (operation, pending) => {
           const operationVisibleCount = getVisibleCount(this.#state);
 
           switch (operation.type) {
@@ -673,7 +767,7 @@ export class PathStore {
                 finalizeEvent(
                   this.#state,
                   operationVisibleCount,
-                  addPath(this.#state, operation.path)
+                  addPath(this.#state, operation.path, pending)
                 )
               );
               break;
@@ -703,7 +797,7 @@ export class PathStore {
               break;
             }
           }
-        }
+        });
 
         const projectionChanged =
           childEvents.some((event) => event.projectionChanged) ||
@@ -887,6 +981,8 @@ export class PathStore {
     >();
 
     for (const path of expandedPaths) {
+      // A lone slash resolves a directory with an empty segment.
+      if (path.length === 0) continue;
       if (previousPath != null && path < previousPath) {
         previousPath = null;
         previousEndIndex = 0;
@@ -894,16 +990,8 @@ export class PathStore {
         previousNodeIds.length = 0;
       }
 
-      const hasTrailingSlash =
-        path.length > 0 && path.charCodeAt(path.length - 1) === 47;
+      const hasTrailingSlash = path.charCodeAt(path.length - 1) === 47;
       const endIndex = hasTrailingSlash ? path.length - 1 : path.length;
-      if (endIndex === 0) {
-        previousPath = path;
-        previousEndIndex = endIndex;
-        previousChildOffsets.length = 0;
-        previousNodeIds.length = 0;
-        continue;
-      }
 
       let sharedDepth = 0;
       let unsharedSegmentStart = 0;
@@ -998,11 +1086,17 @@ export class PathStore {
           return false;
         };
 
-        const foundFromStart = searchForSegment(
-          searchStartIndex,
-          childIds.length
-        );
-        if (!foundFromStart && searchStartIndex > 0) {
+        // The scan stops at the first larger name. Custom ordering can
+        // put the requested folder later, so look it up by name instead.
+        if (this.#state.snapshot.options.sort !== 'default') {
+          const nameId = segmentTable.idByValue.get(segment);
+          if (nameId !== undefined) {
+            nextNodeId = ensureChildIdByNameId(nodes, currentIndex).get(nameId);
+          }
+        } else if (
+          !searchForSegment(searchStartIndex, childIds.length) &&
+          searchStartIndex > 0
+        ) {
           searchForSegment(0, searchStartIndex);
         }
         if (nextNodeId === undefined) {
@@ -1135,10 +1229,30 @@ export class PathStore {
     directoryPath: string,
     patch: PathStoreChildPatch
   ): void {
-    // Validate the whole child patch against a throwaway subtree store first so
-    // the real store stays atomic if any later operation would fail. This is an
-    // intentionally heavier O(n) preflight for large directories and a targeted
-    // optimization point if async patch workloads prove it hot.
+    if (
+      validateChildPage(
+        directoryPath,
+        patch.operations,
+        this.#state.snapshot.options.sort,
+        (path) => {
+          const id = findNodeId(this.#state, path);
+          if (id == null) {
+            return null;
+          }
+          const node = requireNode(this.#state, id);
+          if (!isDirectoryNode(node)) {
+            return 'file';
+          }
+          return hasNodeFlag(node, PATH_STORE_NODE_FLAG_EXPLICIT)
+            ? 'directory'
+            : 'implicit-directory';
+        }
+      )
+    ) {
+      return;
+    }
+
+    // Replay dependent edits or custom sorting against a temporary subtree.
     const validationStore = new PathStore({
       paths: this.list(directoryPath),
       presorted: true,
@@ -1148,33 +1262,30 @@ export class PathStore {
   }
 }
 
-function assertOperationTargetsDirectory(
-  directoryPath: string,
-  operation: PathStoreOperation
+// Adds look up children by name and need sibling order only for single-child
+// flattening. Wide directories can defer ordering across a run of adds while
+// keeping IDs, counts, and events in input order. Callback batches and custom
+// comparators can read the store mid-mutation, so keep those updates eager.
+function forEachMutation(
+  state: PathStoreState,
+  operations: readonly PathStoreOperation[],
+  apply: (operation: PathStoreOperation, pending?: PendingChildOrder) => void
 ): void {
-  switch (operation.type) {
-    case 'add':
-    case 'remove':
-      if (
-        !operation.path.startsWith(directoryPath) ||
-        operation.path === directoryPath
-      ) {
-        throw new Error(
-          `Child patch operation must stay within ${directoryPath}: "${operation.path}"`
-        );
+  const pending: PendingChildOrder | undefined =
+    state.snapshot.options.sort === 'default' && operations.length > 1
+      ? new Map()
+      : undefined;
+  try {
+    for (const operation of operations) {
+      if (operation.type !== 'add' && pending != null && pending.size > 0) {
+        flushChildOrder(state, pending);
       }
-      break;
-    case 'move':
-      if (
-        !operation.from.startsWith(directoryPath) ||
-        !operation.to.startsWith(directoryPath) ||
-        operation.from === directoryPath ||
-        operation.to === directoryPath
-      ) {
-        throw new Error(
-          `Child patch move must stay within ${directoryPath}: "${operation.from}" -> "${operation.to}"`
-        );
-      }
-      break;
+      apply(operation, pending);
+    }
+  } finally {
+    // Failed batches keep earlier mutations, even though they emit no event.
+    if (pending != null && pending.size > 0) {
+      flushChildOrder(state, pending);
+    }
   }
 }

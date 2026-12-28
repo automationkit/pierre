@@ -18,7 +18,12 @@ import {
 import { VirtualizedFile } from '../src/components/VirtualizedFile';
 import { VirtualizedFileDiff } from '../src/components/VirtualizedFileDiff';
 import type { Virtualizer } from '../src/components/Virtualizer';
+import { DEFAULT_VIRTUAL_FILE_METRICS } from '../src/constants';
+import { i18n } from '../src/i18n/I18n';
 import type { FileContents, FileDiffMetadata } from '../src/types';
+import { linesFromFileContents } from '../src/utils/computeFileOffsets';
+import { parseDiffFromFile } from '../src/utils/parseDiffFromFile';
+import { assertDefined } from './testUtils';
 
 function installDomConstructors() {
   class FakeHTMLElement {
@@ -99,6 +104,8 @@ function installDomConstructors() {
 
   return {
     cleanup() {
+      // Instances hydrated into these fakes must not render after they go.
+      i18n.__clearSubscribers();
       for (const [key, value] of Object.entries(originalValues)) {
         if (value === undefined) {
           Reflect.deleteProperty(globalThis, key);
@@ -161,6 +168,26 @@ class SpyUnresolvedFile extends UnresolvedFile {
   }
 }
 
+class InspectableVirtualizedFileDiff extends VirtualizedFileDiff {
+  getInputDiffForTest(): FileDiffMetadata | undefined {
+    return this.getInputDiff();
+  }
+
+  getRenderedDiffForTest(): FileDiffMetadata | undefined {
+    return this.getRenderedDiff();
+  }
+
+  public getCachedFiles(): {
+    deletionFile: FileContents | null | undefined;
+    additionFile: FileContents | null | undefined;
+  } {
+    return {
+      deletionFile: this.deletionFile,
+      additionFile: this.additionFile,
+    };
+  }
+}
+
 function createVirtualizer() {
   let connectCalls = 0;
   const virtualizer = {
@@ -171,13 +198,13 @@ function createVirtualizer() {
       return () => {};
     },
     disconnect() {},
-    getOffsetInScrollContainer() {
-      return 0;
-    },
+    measureFile: () => ({ top: 0, scale: 1 }),
     getWindowSpecs() {
       return { top: 0, bottom: 0 };
     },
     instanceChanged() {},
+    markDOMDirty() {},
+    requestHeightReconcile() {},
     isInstanceVisible() {
       return false;
     },
@@ -189,6 +216,16 @@ function createVirtualizer() {
       return connectCalls;
     },
   };
+}
+
+// Mirrors the virtualized placeholder height estimate for the default options
+// used in these tests: the header region (diffHeaderHeight with no top padding
+// because the file header is enabled), one lineHeight per renderer line, and
+// the bottom padding (spacing).
+function getExpectedPlaceholderHeight(rowCount: number): string {
+  const { diffHeaderHeight, lineHeight, spacing } =
+    DEFAULT_VIRTUAL_FILE_METRICS;
+  return `${diffHeaderHeight + rowCount * lineHeight + spacing}px`;
 }
 
 function getPlaceholderHeight(fileContainer: HTMLElement): string | undefined {
@@ -206,6 +243,11 @@ function getPlaceholderHeight(fileContainer: HTMLElement): string | undefined {
 const file: FileContents = {
   name: 'file.ts',
   contents: 'const value = 1;\n',
+};
+
+const modifiedFile: FileContents = {
+  ...file,
+  contents: 'const value = 2;\n',
 };
 
 const unresolvedFile: FileContents = {
@@ -228,6 +270,8 @@ const fileDiff: FileDiffMetadata = {
   isPartial: false,
   deletionLines: [],
   additionLines: [],
+  deletionCharacterCount: 0,
+  additionCharacterCount: 0,
 };
 
 describe('collapsed hydration', () => {
@@ -304,7 +348,16 @@ describe('collapsed hydration', () => {
       instance.hydrate(props);
 
       expect(virtualizerState.connectCalls).toBe(1);
-      expect(getPlaceholderHeight(fileContainer)).not.toBe('0px');
+      const placeholderHeight = getPlaceholderHeight(fileContainer);
+      assertDefined(
+        placeholderHeight,
+        'expected hydration to render a placeholder for the off-screen file'
+      );
+      expect(placeholderHeight).toBe(
+        getExpectedPlaceholderHeight(
+          linesFromFileContents(file.contents).length
+        )
+      );
     } finally {
       dom.cleanup();
     }
@@ -383,18 +436,131 @@ describe('collapsed hydration', () => {
       const fileContainer = dom.createHydrationContainer();
       const props: FileDiffHydrationProps<undefined> = {
         oldFile: file,
-        newFile: {
-          ...file,
-          contents: 'const value = 2;\n',
-        },
+        newFile: modifiedFile,
         fileContainer,
       };
 
       instance.hydrate(props);
 
       expect(virtualizerState.connectCalls).toBe(1);
-      expect(getPlaceholderHeight(fileContainer)).not.toBe('0px');
+      const placeholderHeight = getPlaceholderHeight(fileContainer);
+      assertDefined(
+        placeholderHeight,
+        'expected hydration to render a placeholder for the off-screen file diff'
+      );
+      // The default diff style is split, so the placeholder reserves one row
+      // per split line of the parsed old/new diff.
+      expect(placeholderHeight).toBe(
+        getExpectedPlaceholderHeight(
+          parseDiffFromFile(file, modifiedFile).splitLineCount
+        )
+      );
     } finally {
+      dom.cleanup();
+    }
+  });
+
+  test('VirtualizedFileDiff preserves cached files during off-screen placeholder rerenders', () => {
+    const dom = installDomConstructors();
+    let instance: InspectableVirtualizedFileDiff | undefined;
+    try {
+      const virtualizerState = createVirtualizer();
+      instance = new InspectableVirtualizedFileDiff(
+        undefined,
+        virtualizerState.virtualizer
+      );
+      const fileContainer = dom.createHydrationContainer();
+
+      instance.hydrate({
+        oldFile: file,
+        newFile: modifiedFile,
+        fileContainer,
+      });
+
+      expect(instance.render()).toBe(true);
+      const cachedFiles = instance.getCachedFiles();
+      expect(cachedFiles.deletionFile).toBe(file);
+      expect(cachedFiles.additionFile).toBe(modifiedFile);
+    } finally {
+      instance?.cleanUp();
+      dom.cleanup();
+    }
+  });
+
+  test('VirtualizedFileDiff hydrates a new file from an explicit missing oldFile side', () => {
+    const dom = installDomConstructors();
+    let instance: InspectableVirtualizedFileDiff | undefined;
+    try {
+      const virtualizerState = createVirtualizer();
+      instance = new InspectableVirtualizedFileDiff(
+        undefined,
+        virtualizerState.virtualizer
+      );
+      const fileContainer = dom.createHydrationContainer();
+      const props: FileDiffHydrationProps<undefined> = {
+        oldFile: null,
+        newFile: modifiedFile,
+        fileContainer,
+      };
+
+      instance.hydrate(props);
+
+      expect(instance.fileDiff).toBe(instance.getInputDiffForTest());
+      expect(instance.getRenderedDiffForTest()).toBeUndefined();
+      expect(instance.getInputDiffForTest()?.type).toBe('new');
+      expect(instance.getInputDiffForTest()?.isPartial).toBe(false);
+      expect(virtualizerState.connectCalls).toBe(1);
+      const placeholderHeight = getPlaceholderHeight(fileContainer);
+      assertDefined(
+        placeholderHeight,
+        'expected hydration to render a placeholder for the off-screen new file diff'
+      );
+      expect(placeholderHeight).toBe(
+        getExpectedPlaceholderHeight(
+          parseDiffFromFile(null, modifiedFile).splitLineCount
+        )
+      );
+    } finally {
+      instance?.cleanUp();
+      dom.cleanup();
+    }
+  });
+
+  test('VirtualizedFileDiff hydrates a deleted file from an explicit missing newFile side', () => {
+    const dom = installDomConstructors();
+    let instance: InspectableVirtualizedFileDiff | undefined;
+    try {
+      const virtualizerState = createVirtualizer();
+      instance = new InspectableVirtualizedFileDiff(
+        undefined,
+        virtualizerState.virtualizer
+      );
+      const fileContainer = dom.createHydrationContainer();
+      const props: FileDiffHydrationProps<undefined> = {
+        oldFile: file,
+        newFile: null,
+        fileContainer,
+      };
+
+      instance.hydrate(props);
+
+      expect(instance.fileDiff).toBe(instance.getInputDiffForTest());
+      expect(instance.getRenderedDiffForTest()).toBeUndefined();
+      expect(instance.getInputDiffForTest()?.type).toBe('deleted');
+      expect(instance.getInputDiffForTest()?.isPartial).toBe(false);
+      expect(virtualizerState.connectCalls).toBe(1);
+      const placeholderHeight = getPlaceholderHeight(fileContainer);
+      assertDefined(
+        placeholderHeight,
+        'expected hydration to render a placeholder for the off-screen deleted file diff'
+      );
+      expect(placeholderHeight).toBe(
+        getExpectedPlaceholderHeight(
+          parseDiffFromFile(file, null).splitLineCount
+        )
+      );
+    } finally {
+      instance?.cleanUp();
       dom.cleanup();
     }
   });

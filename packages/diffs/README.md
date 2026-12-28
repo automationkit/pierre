@@ -1,8 +1,9 @@
 # Diffs, from Pierre
 
-`@pierre/diffs` is an open source diff and file rendering library built on
-[Shiki](https://shiki.style/). It's super customizable and packed with the
-features you need. Made with love by
+`@pierre/diffs` is an open source diff and file rendering library that uses
+[Shiki](https://shiki.style/) with its JavaScript regex engine by default, with
+optional Shiki WebAssembly and Highlights backends. It's super customizable and
+packed with the features you need. Made with love by
 [The Pierre Computer Company](https://pierre.computer). Available as vanilla
 JavaScript and React components.
 
@@ -24,23 +25,60 @@ JavaScript and React components.
 ## Install
 
 ```bash
-bun i @pierre/diffs
+pnpm add @pierre/diffs
+```
+
+## Diff library
+
+`FileDiff` and `CodeView` use `jsdiff` by default. Set
+`options.parseDiffOptions.preferredDiffLib` to `'@pierre/patches'` to use the
+WebAssembly backend:
+
+```tsx
+const options = { parseDiffOptions: { preferredDiffLib: '@pierre/patches' } };
+
+<FileDiff fileDiff={fileDiff} options={options} />
+<CodeView items={items} options={options} />
+```
+
+The option controls file diffs, editor updates, and word or character
+highlights. With a worker pool, set `preferredDiffLib` on the pool for
+highlights, like `lineDiffType`. Supplied patch hunks stay unchanged until an
+edit requires a new diff. Both libraries give the same output, so changing the
+library does not recompute a parsed diff. The exception is React `oldFile` and
+`newFile` pairs, which parse again.
+
+If `@pierre/patches` fails, file diffs and word or character highlights log the
+error and use `jsdiff`. On a page that blocks WebAssembly, the error is logged
+once and later diffs go straight to `jsdiff`.
+
+`parseDiffFromFile(oldFile, newFile, { preferredDiffLib: '@pierre/patches' })`
+also accepts the option.
+
+## Agent skill
+
+Install the agent skill for this package with the
+[Skills CLI](https://skills.sh/docs/cli):
+
+```bash
+npx skills add pierrecomputer/pierre --skill diffs
 ```
 
 ## Development
 
-Technically you can use the package manager of your choice, but we use
-[bun](https://bun.sh/).
+We use pnpm for workspace package management and Bun for tests.
+[ARCHITECTURE.md](./ARCHITECTURE.md) maps the rendering and editing pipeline:
+which module owns what, and how a render and a keystroke move through them.
 
 ```bash
-# From the root of the mono repo: setup dependencies
-bun install
+# From the root of the monorepo: setup dependencies
+pnpm install
 
-# Start the demo vite test server from root
-bun run demo:dev
+# Start the demo vite test server
+moonx demo:dev
 
-# To run the docs from root
-bun run docs:dev
+# To run the docs (diffs site)
+moonx docs:dev-diffs
 ```
 
 ### Testing
@@ -53,7 +91,7 @@ bun test
 bun test --update-snapshots
 
 # Type checking
-bun run tsc
+moonx diffs:typecheck
 ```
 
 Tests are located in the `test/` folder and use Bun's native testing framework
@@ -64,12 +102,13 @@ with snapshot support.
 **Applicable to the Pierre team only.**
 
 ```bash
-# You may need to login with npm first:
-npm login
+# You may need to login first:
+pnpm login
 
-# Always run publish from within the package directory
+# Always run publish from within the package directory.
 cd packages/diffs
-bun publish
+pnpm publish
+# In a CI-marked shell: CI= pnpm publish
 ```
 
 ## Building the sprite
@@ -78,7 +117,7 @@ The diff UI uses an SVG sprite built from `@pierre/icons`. From the monorepo
 root:
 
 ```bash
-bun run icons:sprite
+moonx root:icons
 ```
 
 This reads SVGs from `node_modules/@pierre/icons/svg` and writes

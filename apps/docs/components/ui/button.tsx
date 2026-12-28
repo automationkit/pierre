@@ -10,6 +10,8 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default: 'bg-primary text-primary-foreground hover:bg-primary/90',
+        inverse:
+          'bg-white text-neutral-950 hover:bg-neutral-200 active:bg-neutral-300 focus-visible:border-white focus-visible:ring-white/50 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200 dark:active:bg-neutral-300 dark:focus-visible:border-white dark:focus-visible:ring-white/50',
         success:
           'bg-teal-500 text-white hover:bg-teal-500/90 focus-visible:ring-teal-500/20 dark:focus-visible:ring-green-500/40 dark:bg-green-500/60',
         destructive:
@@ -30,11 +32,12 @@ const buttonVariants = cva(
         default: 'h-9 px-3.5 py-2 rounded-lg',
         sm: 'h-8 rounded-md gap-1.5 px-3',
         lg: 'h-10 rounded-md px-6',
-        xl: 'h-11 rounded-md px-7',
+        xl: 'h-11 rounded-lg px-5 text-sm md:h-12 md:text-base',
         icon: 'size-9',
         'icon-md': 'size-8 rounded-md',
         'icon-sm': 'size-5 rounded-sm',
-        'icon-only': 'size-4 rounded-0 p-0',
+        'icon-only':
+          'size-4 rounded-none p-0 hover:bg-transparent dark:hover:bg-transparent focus-visible:ring-0 focus:border-none',
       },
     },
     defaultVariants: {

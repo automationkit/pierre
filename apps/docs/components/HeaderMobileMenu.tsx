@@ -1,5 +1,6 @@
 'use client';
 
+import { usePathname } from 'next/navigation';
 import { useEffect } from 'react';
 
 import { MobileNavLink } from './MobileNavLink';
@@ -7,16 +8,9 @@ import {
   DIFFS_THEME_PATH,
   getExternalUrl,
   type ProductConfig,
-  type ProductId,
-  PRODUCTS,
 } from '@/lib/product-config';
 
-const siteProduct = process.env.NEXT_PUBLIC_SITE ?? 'diffs';
-const isDiffs = siteProduct === 'diffs';
-
-// Order matches Header.tsx so the desktop and mobile navs render the same
-// list of cross-site links.
-const OTHER_PRODUCT_IDS: ProductId[] = ['diffs', 'trees', 'diffshub'];
+const DIFFSHUB_URL = 'https://diffshub.com';
 
 export interface HeaderMobileMenuProps {
   isOpen: boolean;
@@ -34,6 +28,18 @@ export function HeaderMobileMenu({
   onClose,
   product,
 }: HeaderMobileMenuProps) {
+  const pathname = usePathname();
+
+  // Mirror the desktop nav's active treatment: home matches exactly, while
+  // section links (Edit, Highlights, Docs, Themes) match their path prefix.
+  const homePath = product.basePath !== '' ? product.basePath : '/';
+  const isActivePath = (target: string) =>
+    target === homePath ? pathname === target : pathname.startsWith(target);
+  const diffsUrl = getExternalUrl('diffs');
+  const isDiffs = product.id === 'diffs';
+  const otherProductId = isDiffs ? 'trees' : 'diffs';
+  const otherProductName = isDiffs ? 'Trees' : 'Diffs';
+
   useEffect(() => {
     if (isOpen) {
       document.body.classList.add('overflow-hidden');
@@ -59,31 +65,70 @@ export function HeaderMobileMenu({
         className={`mobile-popover md:hidden ${isOpen ? 'is-open' : ''}`}
         onClick={onClose}
       >
-        <MobileNavLink href={product.basePath !== '' ? product.basePath : '/'}>
+        <MobileNavLink href={homePath} active={isActivePath(homePath)}>
           Home
         </MobileNavLink>
-        {product.id !== 'diffshub' && (
-          <MobileNavLink href={product.docsPath}>Docs</MobileNavLink>
-        )}
-        {product.themePath != null && (
-          <MobileNavLink href={product.themePath}>Theme</MobileNavLink>
-        )}
-        {OTHER_PRODUCT_IDS.filter((id) => id !== product.id).map((id) => (
-          <MobileNavLink key={id} href={getExternalUrl(id)} external>
-            {PRODUCTS[id].name}
-          </MobileNavLink>
-        ))}
-        {/* Theme lives only on the diffs site. From any other site, link out
-            to it; on the diffs site itself we already rendered it above via
-            `product.themePath`. */}
-        {!isDiffs && (
+        {isDiffs && (
           <MobileNavLink
-            href={`${getExternalUrl('diffs')}${DIFFS_THEME_PATH}`}
-            external
+            href={`${product.basePath}/edit`}
+            active={isActivePath(`${product.basePath}/edit`)}
           >
-            Theme
+            Edit
           </MobileNavLink>
         )}
+        {isDiffs && (
+          <MobileNavLink
+            href={`${product.basePath}/highlights`}
+            active={isActivePath(`${product.basePath}/highlights`)}
+          >
+            Highlights
+          </MobileNavLink>
+        )}
+        {product.id === 'diffs' && (
+          <MobileNavLink
+            href={`${product.basePath}/words`}
+            active={isActivePath(`${product.basePath}/words`)}
+          >
+            Words
+          </MobileNavLink>
+        )}
+        <MobileNavLink
+          href={product.docsPath}
+          active={isActivePath(product.docsPath)}
+        >
+          Docs
+        </MobileNavLink>
+        <div className="border-border my-1 border-t" />
+        {isDiffs ? (
+          <MobileNavLink
+            href={`${product.basePath}${DIFFS_THEME_PATH}`}
+            active={isActivePath(`${product.basePath}${DIFFS_THEME_PATH}`)}
+          >
+            Themes
+          </MobileNavLink>
+        ) : (
+          <MobileNavLink href={`${diffsUrl}${DIFFS_THEME_PATH}`} external>
+            Themes
+          </MobileNavLink>
+        )}
+        {isDiffs ? (
+          <MobileNavLink
+            href={`${product.basePath}/icons`}
+            active={isActivePath(`${product.basePath}/icons`)}
+          >
+            Icons
+          </MobileNavLink>
+        ) : (
+          <MobileNavLink href={`${diffsUrl}/icons`} external>
+            Icons
+          </MobileNavLink>
+        )}
+        <MobileNavLink href={getExternalUrl(otherProductId)} external>
+          {otherProductName}
+        </MobileNavLink>
+        <MobileNavLink href={DIFFSHUB_URL} external>
+          DiffsHub
+        </MobileNavLink>
       </nav>
     </>
   );

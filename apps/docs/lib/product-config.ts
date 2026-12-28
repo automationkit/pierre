@@ -1,4 +1,5 @@
-export type ProductId = 'diffs' | 'trees' | 'diffshub';
+export type ProductId = 'diffs' | 'trees';
+export type AgentSkillProductId = ProductId | 'highlights' | 'words';
 
 export interface ProductConfig {
   id: ProductId;
@@ -12,27 +13,30 @@ export interface ProductConfig {
   packageName: string;
   installCommand: string;
   githubUrl: string;
+  skillUrl: string;
+  skillInstallCommand: string;
 }
 
 const siteProduct = process.env.NEXT_PUBLIC_SITE ?? 'diffs';
 const isTrees = siteProduct === 'trees';
-const isDiffshub = siteProduct === 'diffshub';
 
 export const PRODUCTS: Record<ProductId, ProductConfig> = {
   diffs: {
     id: 'diffs',
     name: 'Diffs',
-    tagline: 'A diff rendering library',
+    tagline: 'Render diffs and\u00A0code, now with edit',
     description:
-      "@pierre/diffs is an open source diff and code rendering library. It's built on Shiki for syntax highlighting and theming, is super customizable, and comes packed with features.",
+      '@pierre/diffs is an open source diff and code rendering library. Rich syntax highlighting, edit mode, support for custom and Shiki themes, virtualization, and more.',
     llmsDescription:
-      'An open source diff and code rendering library for the web. Built on Shiki for syntax highlighting, with React and vanilla JS APIs, virtualization, SSR support, and extensive theming.',
+      'An open source diff and code rendering library with rich syntax highlighting, edit mode, support for custom and Shiki themes, virtualization, and more. Available with React and vanilla JS APIs',
     basePath: '',
     docsPath: '/docs',
     themePath: '/theme',
     packageName: '@pierre/diffs',
-    installCommand: 'bun i @pierre/diffs',
+    installCommand: 'pnpm add @pierre/diffs',
     githubUrl: 'https://github.com/pierrecomputer/pierre',
+    skillUrl: 'https://www.skills.sh/pierrecomputer/pierre/diffs',
+    skillInstallCommand: 'npx skills add pierrecomputer/pierre --skill diffs',
   },
   trees: {
     id: 'trees',
@@ -45,24 +49,40 @@ export const PRODUCTS: Record<ProductId, ProductConfig> = {
     basePath: '',
     docsPath: '/docs',
     packageName: '@pierre/trees',
-    installCommand: 'bun i @pierre/trees',
+    installCommand: 'pnpm add @pierre/trees',
     githubUrl: 'https://github.com/pierrecomputer/pierre',
+    skillUrl: 'https://www.skills.sh/pierrecomputer/pierre/trees',
+    skillInstallCommand: 'npx skills add pierrecomputer/pierre --skill trees',
   },
-  // Stub microsite. No package, no docs yet — copy is intentionally
-  // placeholder until we figure out what diffshub.com actually is.
-  diffshub: {
-    id: 'diffshub',
-    name: 'DiffsHub',
-    tagline: 'Faster diffs for GitHub URLs',
-    description:
-      'View code changes from any public GitHub diff or patch URL with a super-freaking-fast, beautiful, and virtualized interface.',
-    llmsDescription:
-      'A demo app from The Pierre Computer Company, built with @pierre/diffs and @pierre/trees and enhanced by the new CodeView component.',
-    basePath: '',
-    docsPath: '/',
-    packageName: '',
-    installCommand: '',
-    githubUrl: 'https://github.com/pierrecomputer/pierre',
+};
+
+interface AgentSkillProductConfig {
+  name: string;
+  packageName: string;
+  docsPath: string;
+  skillUrl: string;
+  skillInstallCommand: string;
+}
+
+const AGENT_SKILL_PRODUCTS: Record<
+  AgentSkillProductId,
+  AgentSkillProductConfig
+> = {
+  ...PRODUCTS,
+  highlights: {
+    name: 'Highlights',
+    packageName: '@pierre/highlights',
+    docsPath: '/docs#highlights',
+    skillUrl: 'https://www.skills.sh/pierrecomputer/pierre/highlights',
+    skillInstallCommand:
+      'npx skills add pierrecomputer/pierre --skill highlights',
+  },
+  words: {
+    name: 'Words',
+    packageName: '@pierre/words',
+    docsPath: '/docs#words',
+    skillUrl: 'https://www.skills.sh/pierrecomputer/pierre/words',
+    skillInstallCommand: 'npx skills add pierrecomputer/pierre --skill words',
   },
 };
 
@@ -70,7 +90,6 @@ export const PRODUCTS: Record<ProductId, ProductConfig> = {
 const EXTERNAL_URLS: Record<ProductId, string> = {
   diffs: 'https://diffs.com',
   trees: 'https://trees.software',
-  diffshub: 'https://diffshub.com',
 };
 
 /**
@@ -91,13 +110,78 @@ export function getProductConfig(productId: ProductId): ProductConfig {
   return PRODUCTS[productId];
 }
 
+export function getAgentSkillProductConfig(
+  productId: AgentSkillProductId
+): AgentSkillProductConfig {
+  return AGENT_SKILL_PRODUCTS[productId];
+}
+
+/** Prompt behind the hero's agent button, for pasting into a coding agent. */
+export function getAgentPrompt(productId: AgentSkillProductId): string {
+  const product = AGENT_SKILL_PRODUCTS[productId];
+
+  if (productId === 'highlights') {
+    const siteUrl = EXTERNAL_URLS.diffs;
+
+    return [
+      `Set up ${product.packageName} in this project.`,
+      '',
+      'Install its agent skill first so you have the full API reference:',
+      product.skillInstallCommand,
+      '',
+      'Then:',
+      '- Inspect the repository package manager, framework, and runtime before changing dependencies.',
+      `- Install ${product.packageName} with the repository package manager.`,
+      `- Follow the installed Highlights skill and the official docs: ${siteUrl}${product.docsPath}`,
+      '- Integrate the standalone API that fits the app: HTML, tokens, streaming, or incremental editing.',
+      '- Preserve the existing languages, themes, and rendering behavior unless a change is required.',
+      '- Verify the highlighted output in the target runtime and run the relevant project checks.',
+      "- To use Highlights in @pierre/diffs, set preferredHighlighter: 'highlights' (beta) and use canUseWASM() to fall back to 'shiki-js'.",
+      `Full reference for LLMs: ${siteUrl}/llms-full.txt`,
+    ].join('\n');
+  }
+
+  if (productId === 'words') {
+    const siteUrl = EXTERNAL_URLS.diffs;
+
+    return [
+      `Set up ${product.packageName} in this project.`,
+      '',
+      'Install its agent skill first so you have the full API reference:',
+      product.skillInstallCommand,
+      '',
+      'Then:',
+      '- Inspect the repository package manager, framework, and runtime before you change dependencies.',
+      `- Install ${product.packageName} with the repository package manager.`,
+      `- Follow the installed Words skill and the official docs: ${siteUrl}${product.docsPath}`,
+      '- Choose the API that fits the app: React, HTML/DOM, or core HTML and ANSI output.',
+      '- For streamed text, pass the full Markdown source on each update and keep one renderer per document.',
+      '- Preserve the existing styles and content policy. Treat HTML hooks and plugins as trusted code.',
+      '- Verify the output in the target runtime and run the relevant project checks.',
+      `Full reference for LLMs: ${siteUrl}/llms-full.txt`,
+    ].join('\n');
+  }
+
+  const siteUrl = EXTERNAL_URLS[productId];
+
+  return [
+    `Set up ${product.packageName} in this project.`,
+    '',
+    'Install its agent skill first so you have the full API reference:',
+    product.skillInstallCommand,
+    '',
+    `Then follow that skill to add ${product.packageName}.`,
+    `Docs: ${siteUrl}${product.docsPath}`,
+    `Full reference for LLMs: ${siteUrl}/llms-full.txt`,
+  ].join('\n');
+}
+
 /**
- * Determine which product we're in. With diffs, trees, and diffshub split
- * into separate sites (selected by NEXT_PUBLIC_SITE), every page in a build
- * belongs to a single product, so the pathname is unused.
+ * Determine which product we're in. With diffs and trees split into separate
+ * sites (selected by NEXT_PUBLIC_SITE), every page in a build belongs to a
+ * single product, so the pathname is unused.
  */
 export function getProductFromPathname(_pathname: string): ProductConfig {
-  if (isDiffshub) return PRODUCTS.diffshub;
   if (isTrees) return PRODUCTS.trees;
   return PRODUCTS.diffs;
 }

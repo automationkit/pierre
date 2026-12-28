@@ -1,11 +1,8 @@
 import {
-  ALTERNATE_FILE_NAMES_GIT,
   COMMIT_METADATA_SPLIT,
   FILENAME_HEADER_REGEX,
-  FILENAME_HEADER_REGEX_GIT,
   GIT_DIFF_FILE_BREAK_REGEX,
   INDEX_LINE_METADATA,
-  UNIFIED_DIFF_FILE_BREAK_REGEX,
 } from '../constants';
 import type {
   ChangeContent,
@@ -15,9 +12,22 @@ import type {
   Hunk,
   HunkLineType,
   ParsedPatch,
+  ParsePatchOptions,
 } from '../types';
 import { cleanLastNewline } from './cleanLastNewline';
+import { composeCacheKey } from './composeCacheKey';
 import { detachString, releaseStringDetachBuffer } from './detachString';
+import {
+  getHunkSideEndBoundary,
+  getHunkSideStartBoundary,
+} from './getHunkSideBoundaries';
+import { parseQuotedDiffFileName } from './parseQuotedDiffFileName';
+import { realignChangeContentBySimilarity } from './realignChangeContent';
+
+// Keep quotes and transport prefixes until decoding, while allowing spaces in
+// unquoted paths and escaped quotes inside quoted paths.
+const GIT_DIFF_HEADER_FILENAMES =
+  /^diff --git ("a\/(?:[^"\\]|\\.)*"|a\/.+?) ("b\/(?:[^"\\]|\\.)*"|b\/.+?)$/;
 
 interface ParsedHunkHeader {
   additionCount: number;
@@ -27,13 +37,36 @@ interface ParsedHunkHeader {
   hunkContext?: string;
 }
 
+// Ignore legacy arguments that don't match their declared types at runtime.
+function patchOptions(
+  options: ParsePatchOptions | string | undefined,
+  throwOnError?: boolean
+): ParsePatchOptions {
+  if (typeof options === 'object' && options != null) return options;
+  return {
+    cacheKeyPrefix: typeof options === 'string' ? options : undefined,
+    throwOnError: throwOnError === true,
+  };
+}
+
+/** @deprecated Pass an options object instead of positional arguments. */
 export function processPatch(
   data: string,
-  cacheKeyPrefix?: string,
+  cacheKeyPrefix: string | undefined,
   throwOnError?: boolean
+): ParsedPatch;
+export function processPatch(
+  data: string,
+  options?: ParsePatchOptions
+): ParsedPatch;
+export function processPatch(
+  data: string,
+  optionsOrPrefix?: ParsePatchOptions | string,
+  legacyThrowOnError?: boolean
 ): ParsedPatch {
+  const options = patchOptions(optionsOrPrefix, legacyThrowOnError);
   try {
-    return _processPatch(data, cacheKeyPrefix, throwOnError);
+    return _processPatch(data, options);
   } finally {
     releaseStringDetachBuffer();
   }
@@ -41,13 +74,19 @@ export function processPatch(
 
 function _processPatch(
   data: string,
-  cacheKeyPrefix?: string,
-  throwOnError = false
+  {
+    cacheKeyPrefix,
+    disableLineMatching,
+    throwOnError = false,
+  }: ParsePatchOptions = {},
+  patchIndex?: number
 ): ParsedPatch {
   const isGitDiff = isGitDiffPatch(data);
   const rawFiles = isGitDiff
-    ? splitAtLinePrefix(data, 'diff --git')
-    : data.split(UNIFIED_DIFF_FILE_BREAK_REGEX);
+    ? splitGitDiffFiles(data)
+    : splitUnifiedDiffFiles(data);
+  const cacheKeyScope =
+    disableLineMatching === true ? 'patch-file-raw' : 'patch-file';
   let patchMetadata: string | undefined;
   const files: FileDiffMetadata[] = [];
   for (const fileOrPatchMetadata of rawFiles) {
@@ -69,7 +108,7 @@ function _processPatch(
       continue;
     } else if (
       !isGitDiff &&
-      !UNIFIED_DIFF_FILE_BREAK_REGEX.test(fileOrPatchMetadata)
+      !startsWithUnifiedDiffFileHeader(fileOrPatchMetadata)
     ) {
       if (patchMetadata == null) {
         patchMetadata = detachString(fileOrPatchMetadata);
@@ -88,9 +127,21 @@ function _processPatch(
     const currentFile = _processFile(fileOrPatchMetadata, {
       cacheKey:
         cacheKeyPrefix != null
-          ? `${cacheKeyPrefix}-${files.length}`
+          ? patchIndex == null
+            ? composeCacheKey(
+                cacheKeyScope,
+                cacheKeyPrefix,
+                String(files.length)
+              )
+            : composeCacheKey(
+                cacheKeyScope,
+                cacheKeyPrefix,
+                String(patchIndex),
+                String(files.length)
+              )
           : undefined,
       isGitDiff,
+      disableLineMatching,
       throwOnError,
     });
     if (currentFile != null) {
@@ -101,6 +152,7 @@ function _processPatch(
 }
 
 interface ProcessFileOptions {
+  disableLineMatching?: boolean;
   cacheKey?: string;
   isGitDiff?: boolean;
   oldFile?: FileContents;
@@ -123,6 +175,7 @@ function _processFile(
   fileDiffString: string,
   {
     cacheKey,
+    disableLineMatching = false,
     isGitDiff = GIT_DIFF_FILE_BREAK_REGEX.test(fileDiffString),
     oldFile,
     newFile,
@@ -175,6 +228,14 @@ function _processFile(
           !isPartial && oldFile != null && newFile != null
             ? splitFileContents(oldFile.contents)
             : [],
+        additionCharacterCount:
+          !isPartial && oldFile != null && newFile != null
+            ? newFile.contents.length
+            : 0,
+        deletionCharacterCount:
+          !isPartial && oldFile != null && newFile != null
+            ? oldFile.contents.length
+            : 0,
         cacheKey: maybeDetachOptionalString(cacheKey),
       };
       // If either file is technically empty, then we should empty the
@@ -188,10 +249,8 @@ function _processFile(
 
       for (const line of lines) {
         if (line.startsWith('diff --git')) {
-          const filenameMatch = line.trim().match(ALTERNATE_FILE_NAMES_GIT);
-          const prevName = filenameMatch?.[1] ?? filenameMatch?.[2];
-          const name = filenameMatch?.[3] ?? filenameMatch?.[4];
-          if (prevName == null || name == null) {
+          const filenameMatch = line.trim().match(GIT_DIFF_HEADER_FILENAMES);
+          if (filenameMatch == null) {
             if (throwOnError) {
               throw Error('parsePatchContent: invalid git diff header');
             } else {
@@ -199,27 +258,28 @@ function _processFile(
             }
             continue;
           }
-          currentFile.name = detachString(name.trim());
+          const prevName = decodeDiffFileName(filenameMatch[1], true);
+          const name = decodeDiffFileName(filenameMatch[2], true);
+          currentFile.name = detachString(name);
           if (prevName !== name) {
-            currentFile.prevName = detachString(prevName.trim());
+            currentFile.prevName = detachString(prevName);
           }
           continue;
         }
 
         const filenameMatch =
           line.startsWith('---') || line.startsWith('+++')
-            ? line.match(
-                isGitDiff ? FILENAME_HEADER_REGEX_GIT : FILENAME_HEADER_REGEX
-              )
+            ? line.match(FILENAME_HEADER_REGEX)
             : null;
         if (filenameMatch != null) {
-          const [, type, fileName] = filenameMatch;
+          const [, type, rawFileName] = filenameMatch;
+          const fileName = decodeDiffFileName(rawFileName, isGitDiff);
           if (type === '---' && fileName !== '/dev/null') {
-            const detachedFileName = detachString(fileName.trim());
+            const detachedFileName = detachString(fileName);
             currentFile.prevName = detachedFileName;
             currentFile.name = detachedFileName;
           } else if (type === '+++' && fileName !== '/dev/null') {
-            currentFile.name = detachString(fileName.trim());
+            currentFile.name = detachString(fileName);
           }
         }
         // Git diffs have a bunch of additional metadata we can pull from
@@ -266,16 +326,31 @@ function _processFile(
               currentFile.mode = detachString(mode);
             }
           }
-          // We have to handle these for pure renames because there won't be
-          // --- and +++ lines
-          if (line.startsWith('rename from ')) {
+          // Pure renames and copies have no --- / +++ headers. These paths
+          // are already relative to the repository, without transport prefixes.
+          if (
+            line.startsWith('rename from ') ||
+            line.startsWith('copy from ')
+          ) {
             currentFile.prevName = detachString(
-              line.slice('rename from '.length).trim()
+              decodeDiffFileName(
+                line.slice(
+                  line.startsWith('rename')
+                    ? 'rename from '.length
+                    : 'copy from '.length
+                )
+              )
             );
           }
-          if (line.startsWith('rename to ')) {
+          if (line.startsWith('rename to ') || line.startsWith('copy to ')) {
             currentFile.name = detachString(
-              line.slice('rename to '.length).trim()
+              decodeDiffFileName(
+                line.slice(
+                  line.startsWith('rename')
+                    ? 'rename to '.length
+                    : 'copy to '.length
+                )
+              )
             );
           }
         }
@@ -341,7 +416,14 @@ function _processFile(
         parsedDeletionLines >= hunkData.deletionCount &&
         !rawLine.startsWith('\\')
       ) {
-        break;
+        const isUnexpectedBodyLine =
+          isHunkBodyLine(rawLine) && !isFormatPatchVersionSeparator(rawLine);
+        if (!isUnexpectedBodyLine) {
+          break;
+        }
+        if (throwOnError) {
+          throw Error('parsePatchContent: hunk has more lines than expected');
+        }
       }
 
       const firstChar = rawLine[0];
@@ -354,6 +436,9 @@ function _processFile(
         firstChar !== ' ' &&
         firstChar !== '\\'
       ) {
+        if (throwOnError) {
+          throw Error('parsePatchContent: invalid hunk line');
+        }
         console.error(
           `parseLineType: Invalid firstChar: "${firstChar}", full line: "${rawLine}"`
         );
@@ -363,6 +448,9 @@ function _processFile(
 
       const type = parseRawLineType(firstChar);
       if (type === 'addition') {
+        if (throwOnError && parsedAdditionLines >= hunkData.additionCount) {
+          throw Error('parsePatchContent: hunk has too many addition lines');
+        }
         const line = getParsedLineContent(rawLine);
         if (currentContent == null || currentContent.type !== 'change') {
           currentContent = createContentGroup(
@@ -376,11 +464,15 @@ function _processFile(
         parsedAdditionLines++;
         if (isPartial) {
           currentFile.additionLines.push(line);
+          currentFile.additionCharacterCount += line.length;
         }
         currentContent.additions++;
         additionLines++;
         lastLineType = 'addition';
       } else if (type === 'deletion') {
+        if (throwOnError && parsedDeletionLines >= hunkData.deletionCount) {
+          throw Error('parsePatchContent: hunk has too many deletion lines');
+        }
         const line = getParsedLineContent(rawLine);
         if (currentContent == null || currentContent.type !== 'change') {
           currentContent = createContentGroup(
@@ -394,11 +486,19 @@ function _processFile(
         parsedDeletionLines++;
         if (isPartial) {
           currentFile.deletionLines.push(line);
+          currentFile.deletionCharacterCount += line.length;
         }
         currentContent.deletions++;
         deletionLines++;
         lastLineType = 'deletion';
       } else if (type === 'context') {
+        if (
+          throwOnError &&
+          (parsedDeletionLines >= hunkData.deletionCount ||
+            parsedAdditionLines >= hunkData.additionCount)
+        ) {
+          throw Error('parsePatchContent: hunk has too many context lines');
+        }
         const line = getParsedLineContent(rawLine);
         if (currentContent == null || currentContent.type !== 'context') {
           currentContent = createContentGroup(
@@ -415,6 +515,8 @@ function _processFile(
         if (isPartial) {
           currentFile.deletionLines.push(line);
           currentFile.additionLines.push(line);
+          currentFile.deletionCharacterCount += line.length;
+          currentFile.additionCharacterCount += line.length;
         }
         currentContent.lines++;
         lastLineType = 'context';
@@ -435,9 +537,11 @@ function _processFile(
         ) {
           const lastIndex = currentFile.additionLines.length - 1;
           if (lastIndex >= 0) {
-            currentFile.additionLines[lastIndex] = cleanLastNewline(
-              currentFile.additionLines[lastIndex]
-            );
+            const line = currentFile.additionLines[lastIndex];
+            const cleanedLine = cleanLastNewline(line);
+            currentFile.additionLines[lastIndex] = cleanedLine;
+            currentFile.additionCharacterCount +=
+              cleanedLine.length - line.length;
           }
         }
         if (
@@ -446,23 +550,73 @@ function _processFile(
         ) {
           const lastIndex = currentFile.deletionLines.length - 1;
           if (lastIndex >= 0) {
-            currentFile.deletionLines[lastIndex] = cleanLastNewline(
-              currentFile.deletionLines[lastIndex]
-            );
+            const line = currentFile.deletionLines[lastIndex];
+            const cleanedLine = cleanLastNewline(line);
+            currentFile.deletionLines[lastIndex] = cleanedLine;
+            currentFile.deletionCharacterCount +=
+              cleanedLine.length - line.length;
           }
         }
       }
+    }
+
+    if (
+      parsedAdditionLines !== hunkData.additionCount ||
+      parsedDeletionLines !== hunkData.deletionCount
+    ) {
+      if (throwOnError) {
+        throw Error('parsePatchContent: hunk line count mismatch');
+      }
+      console.error(
+        `parsePatchContent: hunk line count mismatch: "${firstLine.trimEnd()}", declared old/new ${hunkData.deletionCount}/${hunkData.additionCount}, parsed old/new ${parsedDeletionLines}/${parsedAdditionLines}`
+      );
+      // Re-encode each original boundary using the repaired count. Zero-count
+      // ranges use the boundary itself as their start; positive ranges use +1.
+      const repairedAdditionStart =
+        getHunkSideStartBoundary(
+          hunkData.additionStart,
+          hunkData.additionCount
+        ) + (parsedAdditionLines === 0 ? 0 : 1);
+      const repairedDeletionStart =
+        getHunkSideStartBoundary(
+          hunkData.deletionStart,
+          hunkData.deletionCount
+        ) + (parsedDeletionLines === 0 ? 0 : 1);
+
+      // Hydrated hunks index into full-file line arrays, so their indexes must
+      // move with repaired starts. Partial hunks index patch-built arrays.
+      if (!isPartial) {
+        const additionStartDelta =
+          repairedAdditionStart - hunkData.additionStart;
+        const deletionStartDelta =
+          repairedDeletionStart - hunkData.deletionStart;
+        hunkData.additionLineIndex += additionStartDelta;
+        hunkData.deletionLineIndex += deletionStartDelta;
+        for (const content of hunkData.hunkContent) {
+          content.additionLineIndex += additionStartDelta;
+          content.deletionLineIndex += deletionStartDelta;
+        }
+      }
+
+      hunkData.additionStart = repairedAdditionStart;
+      hunkData.deletionStart = repairedDeletionStart;
+      hunkData.additionCount = parsedAdditionLines;
+      hunkData.deletionCount = parsedDeletionLines;
     }
 
     hunkData.additionLines = additionLines;
     hunkData.deletionLines = deletionLines;
 
     hunkData.collapsedBefore = Math.max(
-      hunkData.additionStart - 1 - lastHunkEnd,
+      getHunkSideStartBoundary(hunkData.additionStart, hunkData.additionCount) -
+        lastHunkEnd,
       0
     );
     currentFile.hunks.push(hunkData);
-    lastHunkEnd = hunkData.additionStart + hunkData.additionCount - 1;
+    lastHunkEnd = getHunkSideEndBoundary(
+      hunkData.additionStart,
+      hunkData.additionCount
+    );
     for (const content of hunkData.hunkContent) {
       if (content.type === 'context') {
         hunkData.splitLineCount += content.lines;
@@ -488,6 +642,14 @@ function _processFile(
   if (currentFile == null) {
     return undefined;
   }
+  if (
+    throwOnError &&
+    isPartial &&
+    !isGitDiff &&
+    currentFile.hunks.length === 0
+  ) {
+    throw Error('parsePatchContent: unified file has no hunks');
+  }
 
   // Account for collapsed lines after the final hunk and increment the
   // split/unified counts properly
@@ -498,7 +660,10 @@ function _processFile(
     currentFile.deletionLines.length > 0
   ) {
     const lastHunk = currentFile.hunks[currentFile.hunks.length - 1];
-    const lastHunkEnd = lastHunk.additionStart + lastHunk.additionCount - 1;
+    const lastHunkEnd = getHunkSideEndBoundary(
+      lastHunk.additionStart,
+      lastHunk.additionCount
+    );
     const totalFileLines = currentFile.additionLines.length;
     const collapsedAfter = Math.max(totalFileLines - lastHunkEnd, 0);
     currentFile.splitLineCount += collapsedAfter;
@@ -539,22 +704,32 @@ function _processFile(
   ) {
     currentFile.prevName = undefined;
   }
+  if (!disableLineMatching) {
+    // Partial diffs hold every line referenced by a change block, so they can
+    // use the same similarity alignment as complete diffs.
+    realignChangeContentBySimilarity(currentFile);
+  }
   return currentFile;
 }
 
-/**
- * Parses a patch file string into an array of parsed patches.
- *
- * @param data - The raw patch file content (supports multi-commit patches)
- * @param cacheKeyPrefix - Optional prefix for generating cache keys. When provided,
- *   each file in the patch will get a cache key in the format `prefix-patchIndex-fileIndex`.
- *   This enables caching of rendered diff results in the worker pool.
- */
+/** @deprecated Pass an options object instead of positional arguments. */
 export function parsePatchFiles(
   data: string,
-  cacheKeyPrefix?: string,
-  throwOnError = false
+  cacheKeyPrefix: string | undefined,
+  throwOnError?: boolean
+): ParsedPatch[];
+/** Parses patch text, including multi-commit patches, with optional cache keys. */
+export function parsePatchFiles(
+  data: string,
+  options?: ParsePatchOptions
+): ParsedPatch[];
+export function parsePatchFiles(
+  data: string,
+  optionsOrPrefix?: ParsePatchOptions | string,
+  legacyThrowOnError?: boolean
 ): ParsedPatch[] {
+  const options = patchOptions(optionsOrPrefix, legacyThrowOnError);
+  const { cacheKeyPrefix, throwOnError = false } = options;
   // NOTE(amadeus): This function is pretty forgiving in that it can accept a
   // patch file that includes commit metdata, multiple commits, or not
   const patches: ParsedPatch[] = [];
@@ -564,12 +739,10 @@ export function parsePatchFiles(
   for (const patch of rawPatches) {
     try {
       patches.push(
-        processPatch(
+        _processPatch(
           patch,
-          cacheKeyPrefix != null
-            ? `${cacheKeyPrefix}-${patches.length}`
-            : undefined,
-          throwOnError
+          options,
+          cacheKeyPrefix != null ? patches.length : undefined
         )
       );
     } catch (error) {
@@ -578,9 +751,23 @@ export function parsePatchFiles(
       } else {
         console.error(error);
       }
+    } finally {
+      releaseStringDetachBuffer();
     }
   }
   return patches;
+}
+
+// Decode only quoted tokens, preserving whitespace inside them. Git's a/ and
+// b/ prefixes are part of the quoted token and must be removed after decoding.
+function decodeDiffFileName(value: string, stripGitPrefix = false): string {
+  const rawName = value.trim();
+  const name = rawName.startsWith('"')
+    ? (parseQuotedDiffFileName(rawName)?.fileName ?? rawName)
+    : rawName;
+  return stripGitPrefix && (name.startsWith('a/') || name.startsWith('b/'))
+    ? name.slice(2)
+    : name;
 }
 
 function hasCommitMetadataBoundary(data: string): boolean {
@@ -616,6 +803,138 @@ function splitWithNewlines(contents: string): string[] {
     lines.push(contents.slice(startIndex));
   }
   return lines;
+}
+
+function splitGitDiffFiles(contents: string): string[] {
+  return splitAtLinePrefix(contents, 'diff --git');
+}
+
+function splitUnifiedDiffFiles(contents: string): string[] {
+  if (contents.length === 0) {
+    return [''];
+  }
+
+  const parts: string[] = [];
+  let partStartIndex = 0;
+  let lineStartIndex = 0;
+  let remainingDeletionLines = 0;
+  let remainingAdditionLines = 0;
+  let hasOpenedUnifiedFile = false;
+
+  while (lineStartIndex < contents.length) {
+    const nextLineStartIndex = getNextLineStartIndex(contents, lineStartIndex);
+    if (remainingDeletionLines <= 0 && remainingAdditionLines <= 0) {
+      if (isUnifiedDiffFileHeaderAt(contents, lineStartIndex)) {
+        if (lineStartIndex > partStartIndex) {
+          parts.push(contents.slice(partStartIndex, lineStartIndex));
+        }
+        partStartIndex = lineStartIndex;
+        hasOpenedUnifiedFile = true;
+        lineStartIndex = getNextLineStartIndex(contents, nextLineStartIndex);
+        continue;
+      }
+
+      if (hasOpenedUnifiedFile && contents.startsWith('@@ -', lineStartIndex)) {
+        const fileHeader = parseHunkHeader(
+          contents.slice(lineStartIndex, nextLineStartIndex)
+        );
+        if (fileHeader != null) {
+          remainingDeletionLines = fileHeader.deletionCount;
+          remainingAdditionLines = fileHeader.additionCount;
+        }
+      }
+      lineStartIndex = nextLineStartIndex;
+      continue;
+    }
+
+    const firstChar = contents[lineStartIndex];
+    if (firstChar === '\\') {
+      lineStartIndex = nextLineStartIndex;
+      continue;
+    }
+
+    if (firstChar === ' ') {
+      remainingDeletionLines = Math.max(remainingDeletionLines - 1, 0);
+      remainingAdditionLines = Math.max(remainingAdditionLines - 1, 0);
+    } else if (firstChar === '-') {
+      remainingDeletionLines = Math.max(remainingDeletionLines - 1, 0);
+    } else if (firstChar === '+') {
+      remainingAdditionLines = Math.max(remainingAdditionLines - 1, 0);
+    }
+    lineStartIndex = nextLineStartIndex;
+  }
+
+  parts.push(contents.slice(partStartIndex));
+  return parts;
+}
+
+function startsWithUnifiedDiffFileHeader(contents: string): boolean {
+  return isUnifiedDiffFileHeaderAt(contents, 0);
+}
+
+function isUnifiedDiffFileHeaderAt(contents: string, lineStartIndex: number) {
+  const nextLineStartIndex = getNextLineStartIndex(contents, lineStartIndex);
+  return (
+    isUnifiedDiffHeaderLineAt(contents, lineStartIndex, '---') &&
+    isUnifiedDiffHeaderLineAt(contents, nextLineStartIndex, '+++')
+  );
+}
+
+function isUnifiedDiffHeaderLineAt(
+  contents: string,
+  lineStartIndex: number,
+  prefix: '---' | '+++'
+): boolean {
+  if (!contents.startsWith(prefix, lineStartIndex)) {
+    return false;
+  }
+
+  const separator = contents[lineStartIndex + prefix.length];
+  if (separator !== ' ' && separator !== '\t') {
+    return false;
+  }
+
+  for (
+    let index = lineStartIndex + prefix.length + 1;
+    index < contents.length;
+    index++
+  ) {
+    const char = contents[index];
+    if (char === '\n' || char === '\r') {
+      break;
+    }
+    if (char !== ' ' && char !== '\t') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getNextLineStartIndex(
+  contents: string,
+  lineStartIndex: number
+): number {
+  const newlineIndex = contents.indexOf('\n', lineStartIndex);
+  return newlineIndex === -1 ? contents.length : newlineIndex + 1;
+}
+
+function isHunkBodyLine(line: string): boolean {
+  const firstChar = line[0];
+  return firstChar === '+' || firstChar === '-' || firstChar === ' ';
+}
+
+function isFormatPatchVersionSeparator(line: string): boolean {
+  if (!line.startsWith('--')) {
+    return false;
+  }
+
+  for (let index = 2; index < line.length; index++) {
+    const char = line[index];
+    if (char !== ' ' && char !== '\t' && char !== '\n' && char !== '\r') {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseHunkHeader(line: string): ParsedHunkHeader | undefined {
